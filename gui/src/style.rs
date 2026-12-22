@@ -131,3 +131,20 @@ pub fn scroll(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     s.vertical_rail.scroller.border = border::rounded(3);
     s
 }
+
+/// Knopf in den Leisten über Liste und Artikel, `active` = ausgewählt.
+pub fn tool(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let base = soft(theme, status);
+        match (active, status) {
+            (true, _) => button::Style {
+                background: Some(RUST.scale_alpha(0.32).into()),
+                text_color: ACCENT,
+                border: outlined(8.0, RUST),
+                ..base
+            },
+            (_, button::Status::Disabled) => button::Style { text_color: DIM.scale_alpha(0.5), ..base },
+            _ => base,
+        }
+    }
+}

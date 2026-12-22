@@ -7,7 +7,7 @@ edition = "2024"
 anyhow = "1.0.105"
 base64 = "0.23.1"
 html2text = "0.17.4"
-iced = { version = "0.14.0", features = ["tokio", "image"] }
+iced = { version = "0.14.0", features = ["tokio", "image", "svg"] }
 open = "5.4.5"
 reader-core = { version = "0.1.0", path = "../core" }
 reader-home = { version = "0.1.0", path = "../home" }

@@ -113,6 +113,9 @@ den Port ins Internet freizugeben.
 | `m` | gelesen / ungelesen umschalten |
 | `s` | merken |
 | `z` | aufschieben (Standard 3 Tage) |
+| `c` | Link des Artikels kopieren (weitere Ziele unter „Teilen“ über dem Artikel) |
+| `+` / `-` | Schrift im Artikel größer / kleiner |
+| `t` | Sortierung wechseln: neueste, älteste, nach Blog |
 | `/` | Suche, Enter springt zum ersten Treffer, Esc leert die Suche |
 | `u` | gelesene Artikel und Blogs ohne neue Artikel aus-/einblenden (auch als Schieberegler unten links) |
 | `h` | negativ trainierte Artikel ein-/ausblenden |

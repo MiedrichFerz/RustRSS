@@ -12,7 +12,7 @@ pub mod sync;
 pub mod text;
 
 pub use config::Config;
-pub use db::{Db, StoryFilter};
+pub use db::{Db, Sort, StoryFilter};
 pub use model::{Feed, Story};
 pub use source::FeedSource;
 

@@ -1,6 +1,7 @@
 //! iced-Oberfläche: Feeds links, Artikelliste in der Mitte, Lese-Ansicht rechts.
 //! Komplett per Tastatur bedienbar (siehe `SHORTCUTS`).
 
+mod share;
 mod slider;
 mod style;
 
@@ -9,11 +10,11 @@ use iced::keyboard::{self, key::Named, Key};
 use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
 use iced::time::Instant;
 use iced::widget::{
-    button, column, container, image, mouse_area, opaque, row, scrollable, stack, text, text_input, Space,
+    button, column, container, image, mouse_area, opaque, row, scrollable, stack, svg, text, text_input, tooltip, Space,
 };
 use iced::{font, time, window, Element, Fill, Font, Subscription, Task, Theme};
 use reader_core::text::decode_entities;
-use reader_core::{now, sync::sync, Config, Db, Feed, Story, StoryFilter};
+use reader_core::{now, sync::sync, Config, Db, Feed, Sort, Story, StoryFilter};
 use std::collections::HashMap;
 use reader_newsblur::NewsBlur;
 use std::time::Duration;
@@ -23,6 +24,9 @@ use slider::Slider;
 
 /// Merkt sich die Stellung des Schalters „Gelesenes ausblenden“.
 const UNREAD_ONLY_KEY: &str = "gui_unread_only";
+const SORT_KEY: &str = "gui_sort";
+const FONT_SIZE_KEY: &str = "gui_font_size";
+const FONT_SIZES: std::ops::RangeInclusive<u32> = 12..=28;
 const ROW_HEIGHT: f32 = 58.0;
 const SEARCH_ID: &str = "search";
 const LIST_ID: &str = "list";
@@ -37,6 +41,9 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["m"], "gelesen / ungelesen"),
     (&["s"], "merken"),
     (&["z"], "aufschieben"),
+    (&["c"], "Link kopieren"),
+    (&["+", "-"], "Schrift größer / kleiner"),
+    (&["t"], "Sortierung wechseln"),
     (&["A", "A"], "alles in der Ansicht als gelesen markieren"),
     (&["u"], "Gelesenes aus- / einblenden"),
     (&["h"], "negativ trainierte Artikel zeigen / verstecken"),
@@ -47,6 +54,11 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
 ];
 
 const LOGO: &[u8] = include_bytes!("../assets/icon.png");
+const SYNC_ICON: &str = include_str!("../assets/sync.svg");
+/// Dauer einer Umdrehung des Sync-Icons.
+const SYNC_TURN: Duration = Duration::from_millis(1100);
+/// Einzelbilder pro Umdrehung. Jedes wird eigens gezeichnet, ein gedrehtes Bild wäre ausgefranst.
+const SYNC_FRAMES: usize = 36;
 
 fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
@@ -107,11 +119,18 @@ struct App {
     /// Dekodierte Feed-Icons, nach Feed-ID.
     icons: HashMap<String, image::Handle>,
     logo: image::Handle,
+    sync_icons: Vec<svg::Handle>,
+    sync_started: Instant,
     theme: Theme,
     slider: Slider,
     /// Zeitpunkt des letzten Bildes, für die Animation des Schiebereglers.
     now: Instant,
     show_help: bool,
+    sort: Sort,
+    /// Suchtreffer nach Relevanz, bis eine andere Sortierung gewählt wird.
+    by_relevance: bool,
+    show_share: bool,
+    font_size: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +146,13 @@ enum Message {
     Slider(slider::Event),
     Frame(Instant),
     ToggleHelp,
+    SetSort(Sort),
+    ToggleRead,
+    ToggleStar,
+    Snooze,
+    ToggleShare,
+    Share(share::Target),
+    FontSize(i32),
     Sync,
     Synced(Result<String, String>),
     LoginUser(String),
@@ -141,6 +167,8 @@ impl App {
         let db = Db::open(&cfg.database_path().expect("Kein Datenpfad")).expect("Datenbank nicht zu öffnen");
         let logged_in = !reader_home::needs_login(&cfg, &db);
         let unread_only = db.get_kv(UNREAD_ONLY_KEY).ok().flatten().as_deref() != Some("0");
+        let sort = db.get_kv(SORT_KEY).ok().flatten().map_or(Sort::Newest, |s| sort_from_key(&s));
+        let font_size = db.get_kv(FONT_SIZE_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(16);
         let mut app = App {
             cfg,
             db,
@@ -165,10 +193,16 @@ impl App {
             status: String::new(),
             icons: HashMap::new(),
             logo: image::Handle::from_bytes(LOGO),
+            sync_icons: sync_icons(),
+            sync_started: Instant::now(),
             theme: style::theme(),
             slider: Slider::new(unread_only),
             now: Instant::now(),
             show_help: false,
+            sort,
+            by_relevance: true,
+            show_share: false,
+            font_size: font_size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end()),
         };
         app.reload_nav();
         app.reload_stories();
@@ -189,6 +223,8 @@ impl App {
         }
         if self.slider.is_animating(self.now) {
             subs.push(window::frames().map(Message::Frame));
+        } else if self.syncing {
+            subs.push(time::every(Duration::from_millis(33)).map(Message::Frame));
         }
         Subscription::batch(subs)
     }
@@ -217,12 +253,21 @@ impl App {
             .unwrap_or(0);
     }
 
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    fn active_sort(&self) -> Sort {
+        if self.searching() && self.by_relevance { Sort::Relevance } else { self.sort }
+    }
+
     fn filter(&self) -> StoryFilter {
-        let searching = !self.query.trim().is_empty();
+        let searching = self.searching();
         let mut f = StoryFilter {
             unread_only: self.unread_only && !searching,
             show_hidden: self.show_hidden,
             query: self.query.clone(),
+            sort: self.active_sort(),
             ..Default::default()
         };
         match self.nav.get(self.nav_idx) {
@@ -254,10 +299,22 @@ impl App {
     /// wenn er inzwischen als gelesen gilt (z. B. beim automatischen Sync).
     fn reload_keeping_open(&mut self) {
         let open = self.selected().cloned();
+        let old_pos = self.sel;
         let body = self.body.clone();
         self.reload_stories();
         if let (None, Some(s)) = (self.sel, open) {
-            let pos = self.stories.iter().position(|o| o.published < s.published).unwrap_or(self.stories.len());
+            let title = |id: &str| self.feed_title(id).to_lowercase();
+            let pos = match self.active_sort() {
+                Sort::Relevance => old_pos,
+                Sort::Newest => self.stories.iter().position(|o| o.published < s.published),
+                Sort::Oldest => self.stories.iter().position(|o| o.published > s.published),
+                Sort::Feed => {
+                    let key = |s: &Story| (title(&s.feed_id), std::cmp::Reverse(s.published));
+                    let own = key(&s);
+                    self.stories.iter().position(|o| key(o) > own)
+                }
+            };
+            let pos = pos.unwrap_or(self.stories.len()).min(self.stories.len());
             self.stories.insert(pos, s);
             self.sel = Some(pos);
             self.body = body;
@@ -275,6 +332,7 @@ impl App {
             return Task::none();
         }
         self.sel = Some(idx);
+        self.show_share = false;
         let story = &mut self.stories[idx];
         self.body = html2text::from_read(story.content.as_bytes(), 400).unwrap_or_else(|_| story.content.clone());
         if !story.read {
@@ -314,11 +372,47 @@ impl App {
         self.select_nav(self.nav_idx)
     }
 
+    fn set_sort(&mut self, sort: Sort) -> Task<Message> {
+        self.by_relevance = sort == Sort::Relevance;
+        if sort != Sort::Relevance {
+            self.sort = sort;
+            let _ = self.db.set_kv(SORT_KEY, sort_key(sort));
+        }
+        self.reload_keeping_open();
+        operation::snap_to(LIST_ID, RelativeOffset::START)
+    }
+
+    fn change_font_size(&mut self, by: i32) {
+        let size = self.font_size.saturating_add_signed(by);
+        self.font_size = size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
+        let _ = self.db.set_kv(FONT_SIZE_KEY, &self.font_size.to_string());
+    }
+
+    fn share(&mut self, target: share::Target) -> Task<Message> {
+        let Some(s) = self.selected() else { return Task::none() };
+        let action = share::action(target, &decode_entities(&s.title), &s.url);
+        self.show_share = false;
+        match action {
+            share::Action::Copy(content) => {
+                self.status = "In die Zwischenablage kopiert".into();
+                iced::clipboard::write(content)
+            }
+            share::Action::Open(url) => {
+                if let Err(e) = open::that_detached(&url) {
+                    self.status = format!("Teilen fehlgeschlagen: {e}");
+                }
+                Task::none()
+            }
+        }
+    }
+
     fn start_sync(&mut self) -> Task<Message> {
         if self.syncing || !matches!(self.screen, Screen::Main) {
             return Task::none();
         }
         self.syncing = true;
+        self.sync_started = Instant::now();
+        self.now = self.sync_started;
         self.status = "Synchronisiere …".into();
         let cfg = self.cfg.clone();
         Task::perform(
@@ -386,9 +480,10 @@ impl App {
     }
 
     fn open_link(&mut self) {
-        if let Some(s) = self.selected()
-            && let Err(e) = open::that_detached(&s.url)
-        {
+        let Some(s) = self.selected() else { return };
+        if !share::is_web_link(&s.url) {
+            self.status = "Dieser Artikel hat keinen gültigen Weblink".into();
+        } else if let Err(e) = open::that_detached(&s.url) {
             self.status = format!("Link lässt sich nicht öffnen: {e}");
         }
     }
@@ -421,6 +516,10 @@ impl App {
             Key::Character("m") => self.toggle_read(),
             Key::Character("s") => self.toggle_star(),
             Key::Character("z") => self.snooze(),
+            Key::Character("c") => return self.share(share::Target::Link),
+            Key::Character("+") => self.change_font_size(1),
+            Key::Character("-") => self.change_font_size(-1),
+            Key::Character("t") => return self.set_sort(next_sort(self.active_sort())),
             Key::Character("A") => self.mark_all_read(),
             Key::Character("r") => return self.start_sync(),
             Key::Character("u") => return self.set_unread_only(!self.unread_only),
@@ -434,8 +533,10 @@ impl App {
             Key::Character("/") => {
                 return Task::batch([operation::focus(SEARCH_ID), operation::select_all(SEARCH_ID)]);
             }
+            Key::Named(Named::Escape) if self.show_share => self.show_share = false,
             Key::Named(Named::Escape) if !self.query.is_empty() => {
                 self.query.clear();
+                self.by_relevance = true;
                 self.reload_stories();
             }
             Key::Named(Named::Space) => {
@@ -456,6 +557,7 @@ impl App {
             Message::StorySelect(i) => return self.select_story(i),
             Message::Query(q) => {
                 self.query = q;
+                self.by_relevance |= !self.searching();
                 self.sel = None;
                 self.reload_stories();
             }
@@ -493,6 +595,13 @@ impl App {
             }
             Message::Frame(at) => self.now = at,
             Message::ToggleHelp => self.show_help = !self.show_help,
+            Message::SetSort(s) => return self.set_sort(s),
+            Message::ToggleRead => self.toggle_read(),
+            Message::ToggleStar => self.toggle_star(),
+            Message::Snooze => self.snooze(),
+            Message::ToggleShare => self.show_share = !self.show_share,
+            Message::Share(t) => return self.share(t),
+            Message::FontSize(by) => self.change_font_size(by),
             Message::LoginUser(u) => {
                 if let Screen::Login(f) = &mut self.screen {
                     f.user = u;
@@ -583,10 +692,7 @@ impl App {
                 .size(14)
                 .style(style::input)
                 .width(Fill),
-            button(text(if self.syncing { "Synchronisiere …" } else { "Synchronisieren" }).size(13))
-                .padding([9, 14])
-                .on_press_maybe((!self.syncing).then_some(Message::Sync))
-                .style(style::soft),
+            self.view_sync_button(),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center);
@@ -601,6 +707,27 @@ impl App {
 
         let main = column![top, body, self.view_footer()].spacing(10).padding(12);
         if self.show_help { stack![main, self.view_help_dialog()].into() } else { main.into() }
+    }
+
+    /// Runder Pfeil, der sich während der Synchronisierung dreht.
+    fn view_sync_button(&self) -> Element<'_, Message> {
+        let frame = if self.syncing {
+            let turns = self.now.duration_since(self.sync_started).as_secs_f32() / SYNC_TURN.as_secs_f32();
+            (turns * SYNC_FRAMES as f32) as usize % SYNC_FRAMES
+        } else {
+            0
+        };
+        let icon = svg(self.sync_icons[frame].clone())
+            .width(20)
+            .height(20)
+            .style(|_, _| svg::Style { color: Some(style::ACCENT) });
+        let button = button(icon)
+            .padding(8)
+            .on_press_maybe((!self.syncing).then_some(Message::Sync))
+            .style(style::soft);
+        let hint = if self.syncing { "Synchronisiere …" } else { "Synchronisieren (r)" };
+        let hint = container(text(hint).size(12)).padding([5, 9]).style(style::keycap);
+        tooltip(button, hint, tooltip::Position::Left).gap(6).into()
     }
 
     /// Untere Zeile: Schieberegler, Statusmeldung, Tastenkürzel.
@@ -704,6 +831,7 @@ impl App {
         .spacing(10)
         .padding([6, 12])
         .align_y(iced::Alignment::Center);
+        let head = column![head, self.view_list_tools()].spacing(4);
 
         if self.stories.is_empty() {
             let msg = if !self.query.is_empty() {
@@ -776,13 +904,47 @@ impl App {
             source,
             text(decode_entities(&s.title)).size(26).font(BOLD).line_height(1.25),
             text(meta.join(" · ")).size(12).color(style::DIM),
-            button(text("Im Browser öffnen").size(13)).padding([7, 14]).style(style::accent).on_press(Message::OpenLink),
             Space::new().height(4),
-            text(&self.body).size(16).line_height(1.6),
+            text(&self.body).size(self.font_size).line_height(1.6),
         ]
         .spacing(12)
         .max_width(760);
-        slim_scroll(container(content).center_x(Fill).padding([20, 28])).id(READER_ID).into()
+        let article = slim_scroll(container(content).center_x(Fill).padding([20, 28])).id(READER_ID);
+        column![self.view_reader_tools(s), article].spacing(8).into()
+    }
+
+    /// Leiste über dem Artikel; „Teilen“ klappt eine zweite Zeile auf.
+    fn view_reader_tools(&self, s: &Story) -> Element<'_, Message> {
+        let main = row![
+            tool("Im Browser öffnen", false, Some(Message::OpenLink)),
+            tool(if s.starred { "★ Gemerkt" } else { "☆ Merken" }, s.starred, Some(Message::ToggleStar)),
+            tool("Aufschieben", false, Some(Message::Snooze)),
+            tool("Teilen", self.show_share, Some(Message::ToggleShare)),
+            tool("A−", false, (self.font_size > *FONT_SIZES.start()).then_some(Message::FontSize(-1))),
+            tool("A+", false, (self.font_size < *FONT_SIZES.end()).then_some(Message::FontSize(1))),
+        ]
+        .spacing(6)
+        .wrap();
+        let mut tools = column![main].spacing(6).padding([4, 6]);
+        if self.show_share {
+            let targets = share::TARGETS.iter().map(|(t, label)| tool(label, false, Some(Message::Share(*t))));
+            tools = tools.push(row(targets).spacing(6).wrap());
+        }
+        tools.into()
+    }
+
+    /// Leiste über der Artikelliste: Sortierung und Gelesen-Schalter.
+    fn view_list_tools(&self) -> Element<'_, Message> {
+        let active = self.active_sort();
+        let sorts = SORTS.iter().filter(|(s, _)| *s != Sort::Relevance || self.searching());
+        let sorts = row(sorts.map(|(s, label)| tool(label, *s == active, Some(Message::SetSort(*s))))).spacing(4);
+        let read = self.selected().is_some_and(|s| s.read);
+        let toggle = tool(
+            if read { "Als ungelesen" } else { "Als gelesen" },
+            false,
+            self.selected().map(|_| Message::ToggleRead),
+        );
+        row![container(sorts).width(Fill), toggle].padding([0, 6]).into()
     }
 
     fn feed_title(&self, id: &str) -> String {
@@ -796,6 +958,18 @@ impl App {
 
 const BOLD: Font = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
 
+/// Das Sync-Icon in allen Drehstellungen, gegen den Uhrzeigersinn.
+fn sync_icons() -> Vec<svg::Handle> {
+    let frame = |i: usize| {
+        let angle = 360.0 * i as f32 / SYNC_FRAMES as f32;
+        let svg = SYNC_ICON
+            .replacen("<path", &format!("<g transform=\"rotate(-{angle} 12 12)\"><path"), 1)
+            .replace("</svg>", "</g></svg>");
+        svg::Handle::from_memory(svg.into_bytes())
+    };
+    (0..SYNC_FRAMES).map(frame).collect()
+}
+
 /// Senkrechter Scrollbereich mit schmalem Balken.
 fn slim_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scrollable<'a, Message> {
     let bar = scrollable::Scrollbar::new().width(6).scroller_width(6);
@@ -804,6 +978,15 @@ fn slim_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scro
         .style(style::scroll)
         .width(Fill)
         .height(Fill)
+}
+
+/// Kleiner Knopf in den Leisten über Liste und Artikel.
+fn tool(label: &str, active: bool, on_press: Option<Message>) -> Element<'_, Message> {
+    button(text(label).size(12).wrapping(text::Wrapping::None))
+        .padding([5, 9])
+        .style(style::tool(active))
+        .on_press_maybe(on_press)
+        .into()
 }
 
 fn keycap(key: &str) -> Element<'_, Message> {
@@ -839,6 +1022,33 @@ fn build_nav(feeds: &[(Feed, u32)], hide_empty: bool, current: Option<&str>) -> 
         }
     }
     nav
+}
+
+const SORTS: &[(Sort, &str)] =
+    &[(Sort::Relevance, "Relevanz"), (Sort::Newest, "Neueste"), (Sort::Oldest, "Älteste"), (Sort::Feed, "Nach Blog")];
+
+fn next_sort(s: Sort) -> Sort {
+    match s {
+        Sort::Newest => Sort::Oldest,
+        Sort::Oldest => Sort::Feed,
+        Sort::Feed | Sort::Relevance => Sort::Newest,
+    }
+}
+
+fn sort_key(s: Sort) -> &'static str {
+    match s {
+        Sort::Relevance | Sort::Newest => "newest",
+        Sort::Oldest => "oldest",
+        Sort::Feed => "feed",
+    }
+}
+
+fn sort_from_key(key: &str) -> Sort {
+    match key {
+        "oldest" => Sort::Oldest,
+        "feed" => Sort::Feed,
+        _ => Sort::Newest,
+    }
 }
 
 fn nav_key(n: &Nav) -> String {

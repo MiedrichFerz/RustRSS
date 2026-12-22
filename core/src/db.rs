@@ -70,6 +70,18 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 "#;
 
+/// Reihenfolge einer Artikelliste.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Sort {
+    /// Bei einer Suche die besten Treffer zuerst, sonst wie `Newest`.
+    #[default]
+    Relevance,
+    Newest,
+    Oldest,
+    /// Nach Blog gruppiert, darin neueste zuerst.
+    Feed,
+}
+
 /// Welche Artikel eine Liste zeigen soll.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoryFilter {
@@ -83,6 +95,7 @@ pub struct StoryFilter {
     pub show_hidden: bool,
     /// Suchbegriffe (Volltext). Leer = keine Suche.
     pub query: String,
+    pub sort: Sort,
     pub limit: u32,
 }
 
@@ -356,12 +369,14 @@ impl Db {
             sql.push_str(" WHERE ");
             sql.push_str(&conds.join(" AND "));
         }
-        // Suche: Relevanz; sonst Fokus-Artikel zuerst, dann neueste.
-        if query.is_some() {
-            sql.push_str(" ORDER BY bm25(stories_fts), s.published DESC");
-        } else {
-            sql.push_str(" ORDER BY s.published DESC");
-        }
+        sql.push_str(match f.sort {
+            Sort::Relevance if query.is_some() => " ORDER BY bm25(stories_fts), s.published DESC",
+            Sort::Relevance | Sort::Newest => " ORDER BY s.published DESC",
+            Sort::Oldest => " ORDER BY s.published ASC",
+            Sort::Feed => {
+                " ORDER BY (SELECT title FROM feeds WHERE id = s.feed_id) COLLATE NOCASE, s.feed_id, s.published DESC"
+            }
+        });
         let limit = if f.limit == 0 { 500 } else { f.limit };
         sql.push_str(&format!(" LIMIT {limit}"));
 
@@ -594,6 +609,30 @@ mod tests {
         assert_eq!(hits[0].id, "a");
         let f = StoryFilter { query: "\"broken".into(), ..Default::default() };
         assert!(db.stories(&f).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sorts_stories() {
+        let mut db = Db::open_in_memory().unwrap();
+        let feed = |id: &str, title: &str| Feed {
+            id: id.into(),
+            title: title.into(),
+            folder: String::new(),
+            site_url: String::new(),
+            favicon: String::new(),
+        };
+        db.replace_feeds(&[feed("1", "Zoo"), feed("2", "apfel")]).unwrap();
+        for (id, feed_id, published) in [("a", "1", 10), ("b", "2", 20), ("c", "1", 30)] {
+            db.insert_story(&Story { feed_id: feed_id.into(), ..story(id, "Rust", published) }, false).unwrap();
+        }
+        let ids = |sort, query: &str| {
+            let f = StoryFilter { sort, query: query.into(), ..Default::default() };
+            db.stories(&f).unwrap().into_iter().map(|s| s.id).collect::<String>()
+        };
+        assert_eq!(ids(Sort::Newest, ""), "cba");
+        assert_eq!(ids(Sort::Oldest, ""), "abc");
+        assert_eq!(ids(Sort::Feed, ""), "bca");
+        assert_eq!(ids(Sort::Oldest, "rust"), "abc");
     }
 
     #[test]
