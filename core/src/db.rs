@@ -1,8 +1,10 @@
 use crate::config::Retention;
 use crate::model::{Feed, Story};
+use crate::related::{analyze, Doc};
 use crate::now;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashMap;
 use std::path::Path;
 
 const SCHEMA: &str = r#"
@@ -64,11 +66,22 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at INTEGER NOT NULL
 );
 
+-- Artikel anderer Blogs zum selben Thema, nach jedem Sync neu berechnet.
+CREATE TABLE IF NOT EXISTS similar (
+    story_id TEXT NOT NULL,
+    other_id TEXT NOT NULL,
+    score    REAL NOT NULL,
+    PRIMARY KEY (story_id, other_id)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 "#;
+
+/// So viele Artikel zeigt eine Liste höchstens, wenn nichts anderes verlangt ist.
+pub const DEFAULT_LIMIT: u32 = 500;
 
 /// Reihenfolge einer Artikelliste.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -93,6 +106,8 @@ pub struct StoryFilter {
     pub starred_only: bool,
     /// Negativ bewertete Artikel mit anzeigen.
     pub show_hidden: bool,
+    /// Auch überholte Fassungen aktualisierter Artikel anzeigen.
+    pub show_outdated: bool,
     /// Suchbegriffe (Volltext). Leer = keine Suche.
     pub query: String,
     pub sort: Sort,
@@ -211,7 +226,7 @@ impl Db {
     }
 
     pub fn feeds(&self) -> Result<Vec<Feed>> {
-        Ok(self.feeds_with_unread()?.into_iter().map(|(f, _)| f).collect())
+        Ok(self.feeds_with_unread(false)?.into_iter().map(|(f, _)| f).collect())
     }
 
     /// Alle Artikel (jeder Status), die seit `since` erschienen sind –
@@ -231,17 +246,18 @@ impl Db {
     }
 
     /// Feeds mit Anzahl sichtbarer ungelesener Artikel, sortiert nach Ordner und Titel.
-    pub fn feeds_with_unread(&self) -> Result<Vec<(Feed, u32)>> {
+    pub fn feeds_with_unread(&self, count_outdated: bool) -> Result<Vec<(Feed, u32)>> {
         let mut stmt = self.conn.prepare(
             "SELECT f.id, f.title, f.folder, f.site_url, f.favicon,
                     (SELECT COUNT(*) FROM stories s
                      WHERE s.feed_id = f.id AND s.read = 0 AND s.score >= 0
+                       AND (?2 OR s.newer_id IS NULL OR s.starred = 1)
                        AND (s.snoozed_until IS NULL OR s.snoozed_until <= ?1))
              FROM feeds f
              ORDER BY f.folder COLLATE NOCASE, f.title COLLATE NOCASE",
         )?;
         let rows = stmt
-            .query_map([now()], |r| {
+            .query_map(params![now(), count_outdated], |r| {
                 Ok((
                     Feed {
                         id: r.get(0)?,
@@ -362,6 +378,10 @@ impl Db {
         } else if !f.show_hidden {
             conds.push("s.score >= 0".into());
         }
+        if !f.show_outdated {
+            // Was ausdrücklich gemerkt ist, bleibt immer sichtbar.
+            conds.push("(s.newer_id IS NULL OR s.starred = 1)".into());
+        }
         if f.starred_only {
             conds.push("s.starred = 1".into());
         }
@@ -377,7 +397,7 @@ impl Db {
                 " ORDER BY (SELECT title FROM feeds WHERE id = s.feed_id) COLLATE NOCASE, s.feed_id, s.published DESC"
             }
         });
-        let limit = if f.limit == 0 { 500 } else { f.limit };
+        let limit = if f.limit == 0 { DEFAULT_LIMIT } else { f.limit };
         sql.push_str(&format!(" LIMIT {limit}"));
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -388,7 +408,21 @@ impl Db {
 
     // ---------- Nutzeraktionen (lokal + Outbox) ----------
 
+    /// Wer die neueste Fassung gelesen hat, hat auch die überholten gelesen.
     pub fn set_read(&self, id: &str, read: bool) -> Result<()> {
+        if read {
+            self.mark_older_read(id)?;
+        }
+        self.set_one_read(id, read)
+    }
+
+    fn mark_older_read(&self, id: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare("SELECT id FROM stories WHERE newer_id = ?1 AND read = 0")?;
+        let older: Vec<String> = stmt.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        older.iter().try_for_each(|old| self.set_one_read(old, true))
+    }
+
+    fn set_one_read(&self, id: &str, read: bool) -> Result<()> {
         let changed = self.conn.execute(
             "UPDATE stories SET read = ?2, read_at = CASE WHEN ?2 THEN ?3 ELSE NULL END
              WHERE id = ?1 AND read != ?2",
@@ -443,6 +477,7 @@ impl Db {
 
     /// Vom Sync: Backend meldet „gelesen“ (z. B. auf dem Handy gelesen).
     pub fn mark_read_from_remote(&self, id: &str) -> Result<()> {
+        self.mark_older_read(id)?;
         self.conn.execute(
             "UPDATE stories SET read = 1, read_at = ?2 WHERE id = ?1 AND read = 0",
             params![id, now()],
@@ -515,6 +550,69 @@ impl Db {
 
     // ---------- Aufbewahrung ----------
 
+    // ---------- Doppelte und ähnliche Artikel ----------
+
+    /// Sucht überholte Fassungen und ähnliche Artikel im ganzen Cache.
+    pub fn update_relations(&mut self) -> Result<()> {
+        let docs = {
+            let mut stmt = self.conn.prepare("SELECT id, feed_id, title, url, content, published FROM stories")?;
+            stmt.query_map([], |r| {
+                Ok(Doc {
+                    id: r.get(0)?,
+                    feed_id: r.get(1)?,
+                    title: r.get(2)?,
+                    url: r.get(3)?,
+                    content: r.get(4)?,
+                    published: r.get(5)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        let relations = analyze(docs);
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE stories SET newer_id = NULL WHERE newer_id IS NOT NULL", [])?;
+        tx.execute("DELETE FROM similar", [])?;
+        {
+            let mut stmt = tx.prepare("UPDATE stories SET newer_id = ?2 WHERE id = ?1")?;
+            for (old, new) in &relations.outdated {
+                stmt.execute([old, new])?;
+            }
+            let mut stmt = tx.prepare("INSERT INTO similar(story_id, other_id, score) VALUES (?1, ?2, ?3)")?;
+            for (a, b, score) in &relations.similar {
+                stmt.execute(params![a, b, score])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Artikel anderer Blogs zum selben Thema, ähnlichste zuerst.
+    pub fn similar(&self, id: &str) -> Result<Vec<Story>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {STORY_COLS} FROM similar x JOIN stories s ON s.id = x.other_id
+             WHERE x.story_id = ?1 AND s.score >= 0 ORDER BY x.score DESC"
+        ))?;
+        Ok(stmt.query_map([id], story_from_row)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Anzahl ähnlicher Artikel je Artikel.
+    pub fn similar_counts(&self) -> Result<HashMap<String, u32>> {
+        self.counts(
+            "SELECT x.story_id, COUNT(*) FROM similar x JOIN stories s ON s.id = x.other_id
+             WHERE s.score >= 0 GROUP BY x.story_id",
+        )
+    }
+
+    /// Anzahl überholter Fassungen je aktuellem Artikel.
+    pub fn outdated_counts(&self) -> Result<HashMap<String, u32>> {
+        self.counts("SELECT newer_id, COUNT(*) FROM stories WHERE newer_id IS NOT NULL GROUP BY newer_id")
+    }
+
+    fn counts(&self, sql: &str) -> Result<HashMap<String, u32>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+    }
+
     /// Räumt alte Artikel nach den Aufbewahrungsregeln auf.
     pub fn cleanup(&self, r: &Retention) -> Result<usize> {
         let t = now();
@@ -541,6 +639,16 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has_favicon {
         conn.execute_batch("ALTER TABLE feeds ADD COLUMN favicon TEXT NOT NULL DEFAULT ''")?;
     }
+    // Verweist bei überholten Fassungen auf den neuesten Artikel.
+    let has_newer: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('stories') WHERE name = 'newer_id'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_newer {
+        conn.execute_batch("ALTER TABLE stories ADD COLUMN newer_id TEXT")?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS stories_newer ON stories(newer_id) WHERE newer_id IS NOT NULL")?;
     Ok(())
 }
 
@@ -633,6 +741,30 @@ mod tests {
         assert_eq!(ids(Sort::Oldest, ""), "abc");
         assert_eq!(ids(Sort::Feed, ""), "bca");
         assert_eq!(ids(Sort::Oldest, "rust"), "abc");
+    }
+
+    #[test]
+    fn outdated_versions_are_hidden_and_read_together() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = Feed { id: "1".into(), title: "x".into(), folder: "".into(), site_url: "".into(), favicon: "".into() };
+        db.replace_feeds(&[f]).unwrap();
+        for (id, title, age) in [("old", "Xbox Ausfall gestört", 100), ("new", "Xbox Ausfall behoben (Update)", 0)] {
+            let s = Story { url: "https://a.de/xbox".into(), ..story(id, title, now() - age) };
+            db.insert_story(&s, false).unwrap();
+        }
+        db.update_relations().unwrap();
+        let ids = |show_outdated| {
+            let list = db.stories(&StoryFilter { show_outdated, ..Default::default() }).unwrap();
+            list.into_iter().map(|s| s.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(false), ["new"]);
+        assert_eq!(ids(true), ["new", "old"]);
+        assert_eq!(db.feeds_with_unread(false).unwrap()[0].1, 1);
+        assert_eq!(db.feeds_with_unread(true).unwrap()[0].1, 2);
+        assert_eq!(db.outdated_counts().unwrap()["new"], 1);
+        db.set_read("new", true).unwrap();
+        assert!(db.story("old").unwrap().unwrap().read);
+        assert_eq!(db.outbox().unwrap().len(), 2);
     }
 
     #[test]

@@ -108,20 +108,36 @@ den Port ins Internet freizugeben.
 |---|---|
 | `j` / `k`, Pfeiltasten | nächster / vorheriger Artikel (markiert als gelesen) |
 | `J` / `K` | nächster / vorheriger Feed bzw. Ordner |
-| `o`, Enter | im Browser öffnen |
+| `o`, Enter | im Browser öffnen (oder auf die Überschrift klicken) |
 | Leertaste | Artikel weiterblättern |
 | `m` | gelesen / ungelesen umschalten |
 | `s` | merken |
 | `z` | aufschieben (Standard 3 Tage) |
 | `c` | Link des Artikels kopieren (weitere Ziele unter „Teilen“ über dem Artikel) |
 | `+` / `-` | Schrift im Artikel größer / kleiner |
+| `b` | Bilder ein-/ausschalten (ausgeschaltet wird nichts von fremden Servern geladen) |
+| `e` | ähnliche Artikel anderer Blogs auf-/zuklappen |
 | `t` | Sortierung wechseln: neueste, älteste, nach Blog |
 | `/` | Suche, Enter springt zum ersten Treffer, Esc leert die Suche |
 | `u` | gelesene Artikel und Blogs ohne neue Artikel aus-/einblenden (auch als Schieberegler unten links) |
 | `h` | negativ trainierte Artikel ein-/ausblenden |
 | `A` `A` | alles in der Ansicht als gelesen (zweimal drücken) |
 | `r` | jetzt synchronisieren |
+| `,` | Einstellungen (auch über das Zahnrad unten rechts) |
 | `?`, F1 | Übersicht der Tastenkürzel |
+
+## Doppelte und ähnliche Artikel
+
+Nach jedem Sync vergleicht die App alle Artikel im Cache. Das läuft komplett lokal.
+
+- **Aktualisierte Artikel:** Veröffentlicht ein Blog einen Artikel erneut (gleiche Adresse und verwandter Titel,
+  oder gleicher Titel auf derselben Seite), bleibt nur die neueste Fassung sichtbar, mit der Marke „Update“. Wer sie
+  liest, hat auch die früheren gelesen. Gemerkte Fassungen bleiben immer sichtbar.
+- **Ähnliche Artikel:** Berichten andere Blogs innerhalb von drei Tagen über dasselbe Thema, zeigt die Liste „≈ 2“.
+  Über dem Artikel lassen sie sich aufklappen, öffnen und zusammen als gelesen markieren. Verglichen werden Wörter,
+  nicht Bedeutungen: Einzelne falsche oder fehlende Treffer sind normal.
+
+Beides lässt sich in den Einstellungen abschalten. Die Schwelle steht als `SIMILAR` in `core/src/related.rs`.
 
 ## Cache und Aufbewahrung
 Der lokale Cache entscheidet über „gelesen“. Artikel, die NewsBlur nach ~14 Tagen
@@ -145,4 +161,5 @@ snooze_days = 3
 ## Noch offen
 
 - Training (Like/Dislike für Autor, Tag, Titel) aus der GUI an NewsBlur senden
-- Bilder / reichere Darstellung der Artikel
+- Volltext nachladen bei Feeds, die nur einen Anriss liefern
+- Bilder dauerhaft zwischenspeichern (bisher nur für die laufende Sitzung)

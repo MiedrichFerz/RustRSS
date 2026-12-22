@@ -4,15 +4,17 @@
 //! Das Backend (z. B. NewsBlur) liefert nur Artikel und bekommt
 //! ausdrückliche Aktionen des Nutzers zurückgemeldet.
 
+pub mod article;
 pub mod config;
 pub mod db;
 pub mod model;
+pub mod related;
 pub mod source;
 pub mod sync;
 pub mod text;
 
 pub use config::Config;
-pub use db::{Db, Sort, StoryFilter};
+pub use db::{Db, Sort, DEFAULT_LIMIT, StoryFilter};
 pub use model::{Feed, Story};
 pub use source::FeedSource;
 

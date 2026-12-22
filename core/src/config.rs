@@ -96,6 +96,14 @@ impl Config {
         toml::from_str(&text).with_context(|| format!("Config {} fehlerhaft", path.display()))
     }
 
+    /// Schreibt die Config zurück, erst daneben und dann in einem Schritt an ihren Platz.
+    pub fn save(&self) -> Result<()> {
+        let path = Self::path()?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("Config {} nicht speicherbar", path.display()))
+    }
+
     pub fn database_path(&self) -> Result<PathBuf> {
         match &self.database {
             Some(p) => Ok(p.clone()),

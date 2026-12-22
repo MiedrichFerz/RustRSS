@@ -130,7 +130,7 @@ fn sync_once(db: &mut Db, cfg: &Config) -> Result<()> {
 }
 
 fn status(db: &Db, cfg: &Config) -> Result<()> {
-    let feeds = db.feeds_with_unread()?;
+    let feeds = db.feeds_with_unread(false)?;
     let unread: u32 = feeds.iter().map(|(_, n)| n).sum();
     println!("Config:     {}", Config::path()?.display());
     println!("Datenbank:  {}", cfg.database_path()?.display());

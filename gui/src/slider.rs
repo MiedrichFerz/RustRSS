@@ -50,6 +50,10 @@ impl Slider {
         }
     }
 
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
     pub fn is_animating(&self, now: Instant) -> bool {
         self.anim.is_animating(now)
     }

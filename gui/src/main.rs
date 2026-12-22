@@ -1,6 +1,9 @@
 //! iced-Oberfläche: Feeds links, Artikelliste in der Mitte, Lese-Ansicht rechts.
 //! Komplett per Tastatur bedienbar (siehe `SHORTCUTS`).
 
+mod article_view;
+mod pictures;
+mod settings;
 mod share;
 mod slider;
 mod style;
@@ -13,17 +16,18 @@ use iced::widget::{
     button, column, container, image, mouse_area, opaque, row, scrollable, stack, svg, text, text_input, tooltip, Space,
 };
 use iced::{font, time, window, Element, Fill, Font, Subscription, Task, Theme};
+use pictures::{Picture, Pictures};
+use reader_core::article::{self, Block};
 use reader_core::text::decode_entities;
-use reader_core::{now, sync::sync, Config, Db, Feed, Sort, Story, StoryFilter};
+use reader_core::{now, sync::sync, Config, Db, Feed, Sort, Story, StoryFilter, DEFAULT_LIMIT};
 use std::collections::HashMap;
 use reader_newsblur::NewsBlur;
 use std::time::Duration;
 
 use reader_home::SESSION_KEY;
+use settings::{Number, Toggle};
 use slider::Slider;
 
-/// Merkt sich die Stellung des Schalters „Gelesenes ausblenden“.
-const UNREAD_ONLY_KEY: &str = "gui_unread_only";
 const SORT_KEY: &str = "gui_sort";
 const FONT_SIZE_KEY: &str = "gui_font_size";
 const FONT_SIZES: std::ops::RangeInclusive<u32> = 12..=28;
@@ -43,6 +47,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["z"], "aufschieben"),
     (&["c"], "Link kopieren"),
     (&["+", "-"], "Schrift größer / kleiner"),
+    (&["b"], "Bilder ein- / ausschalten"),
     (&["t"], "Sortierung wechseln"),
     (&["A", "A"], "alles in der Ansicht als gelesen markieren"),
     (&["u"], "Gelesenes aus- / einblenden"),
@@ -50,10 +55,13 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["/"], "suchen"),
     (&["Esc"], "Suche leeren"),
     (&["r"], "synchronisieren"),
+    (&["e"], "ähnliche Artikel auf- / zuklappen"),
+    (&[","], "Einstellungen"),
     (&["?"], "diese Übersicht"),
 ];
 
 const LOGO: &[u8] = include_bytes!("../assets/icon.png");
+const SETTINGS_ICON: &[u8] = include_bytes!("../assets/settings.svg");
 const SYNC_ICON: &str = include_str!("../assets/sync.svg");
 /// Dauer einer Umdrehung des Sync-Icons.
 const SYNC_TURN: Duration = Duration::from_millis(1100);
@@ -91,6 +99,12 @@ struct LoginForm {
     busy: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Dialog {
+    Help,
+    Settings,
+}
+
 enum Screen {
     Login(LoginForm),
     Main,
@@ -106,10 +120,10 @@ struct App {
     nav_idx: usize,
     stories: Vec<Story>,
     sel: Option<usize>,
-    body: String,
+    /// Der offene Artikel, zerlegt in Bausteine.
+    article: Vec<Block>,
+    pictures: Pictures,
     query: String,
-    /// Gelesene Artikel und Blogs ohne neue Artikel ausblenden.
-    unread_only: bool,
     show_hidden: bool,
     list_offset: f32,
     list_height: f32,
@@ -122,10 +136,17 @@ struct App {
     sync_icons: Vec<svg::Handle>,
     sync_started: Instant,
     theme: Theme,
-    slider: Slider,
+    settings_icon: svg::Handle,
+    /// Ein Schieberegler je `Toggle`, er hält auch dessen Stellung.
+    sliders: [Slider; Toggle::ALL.len()],
     /// Zeitpunkt des letzten Bildes, für die Animation des Schiebereglers.
     now: Instant,
-    show_help: bool,
+    dialog: Option<Dialog>,
+    /// Artikel anderer Blogs zum Thema des offenen Artikels.
+    similar: Vec<Story>,
+    show_similar: bool,
+    similar_counts: HashMap<String, u32>,
+    outdated_counts: HashMap<String, u32>,
     sort: Sort,
     /// Suchtreffer nach Relevanz, bis eine andere Sortierung gewählt wird.
     by_relevance: bool,
@@ -142,10 +163,14 @@ enum Message {
     QuerySubmit,
     ListScrolled(scrollable::Viewport),
     OpenLink,
-    SetUnreadOnly(bool),
-    Slider(slider::Event),
+    SetToggle(Toggle, bool),
+    Slider(Toggle, slider::Event),
+    SetNumber(Number, bool),
     Frame(Instant),
-    ToggleHelp,
+    Dialog(Option<Dialog>),
+    ToggleSimilar,
+    OpenSimilar(usize),
+    MarkSimilarRead,
     SetSort(Sort),
     ToggleRead,
     ToggleStar,
@@ -153,6 +178,8 @@ enum Message {
     ToggleShare,
     Share(share::Target),
     FontSize(i32),
+    PictureLoaded(String, Picture),
+    OpenUrl(String),
     Sync,
     Synced(Result<String, String>),
     LoginUser(String),
@@ -166,7 +193,12 @@ impl App {
         let cfg = Config::load().expect("Config nicht lesbar");
         let db = Db::open(&cfg.database_path().expect("Kein Datenpfad")).expect("Datenbank nicht zu öffnen");
         let logged_in = !reader_home::needs_login(&cfg, &db);
-        let unread_only = db.get_kv(UNREAD_ONLY_KEY).ok().flatten().as_deref() != Some("0");
+        let sliders = Toggle::ALL.map(|t| {
+            Slider::new(match t.key() {
+                Some(key) => db.get_kv(key).ok().flatten().as_deref() != Some("0"),
+                None => cfg.retention.keep_starred,
+            })
+        });
         let sort = db.get_kv(SORT_KEY).ok().flatten().map_or(Sort::Newest, |s| sort_from_key(&s));
         let font_size = db.get_kv(FONT_SIZE_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(16);
         let mut app = App {
@@ -182,9 +214,9 @@ impl App {
             nav_idx: 0,
             stories: Vec::new(),
             sel: None,
-            body: String::new(),
+            article: Vec::new(),
+            pictures: Pictures::new(),
             query: String::new(),
-            unread_only,
             show_hidden: false,
             list_offset: 0.0,
             list_height: 600.0,
@@ -196,9 +228,14 @@ impl App {
             sync_icons: sync_icons(),
             sync_started: Instant::now(),
             theme: style::theme(),
-            slider: Slider::new(unread_only),
+            settings_icon: svg::Handle::from_memory(SETTINGS_ICON),
+            sliders,
             now: Instant::now(),
-            show_help: false,
+            dialog: None,
+            similar: Vec::new(),
+            show_similar: false,
+            similar_counts: HashMap::new(),
+            outdated_counts: HashMap::new(),
             sort,
             by_relevance: true,
             show_share: false,
@@ -206,6 +243,7 @@ impl App {
         };
         app.reload_nav();
         app.reload_stories();
+        app.load_relations();
         let task = if logged_in { Task::done(Message::Sync) } else { Task::none() };
         (app, task)
     }
@@ -221,7 +259,7 @@ impl App {
         if minutes > 0 && matches!(self.screen, Screen::Main) {
             subs.push(time::every(Duration::from_secs(minutes * 60)).map(|_| Message::Sync));
         }
-        if self.slider.is_animating(self.now) {
+        if self.sliders.iter().any(|s| s.is_animating(self.now)) {
             subs.push(window::frames().map(Message::Frame));
         } else if self.syncing {
             subs.push(time::every(Duration::from_millis(33)).map(Message::Frame));
@@ -245,8 +283,8 @@ impl App {
 
     fn reload_nav(&mut self) {
         let current = self.nav.get(self.nav_idx).map(nav_key);
-        self.feeds = self.db.feeds_with_unread().unwrap_or_default();
-        self.nav = build_nav(&self.feeds, self.unread_only, current.as_deref());
+        self.feeds = self.db.feeds_with_unread(!self.is_on(Toggle::HideOutdated)).unwrap_or_default();
+        self.nav = build_nav(&self.feeds, self.is_on(Toggle::UnreadOnly), current.as_deref());
         self.load_icons();
         self.nav_idx = current
             .and_then(|k| self.nav.iter().position(|n| nav_key(n) == k))
@@ -264,7 +302,8 @@ impl App {
     fn filter(&self) -> StoryFilter {
         let searching = self.searching();
         let mut f = StoryFilter {
-            unread_only: self.unread_only && !searching,
+            unread_only: self.is_on(Toggle::UnreadOnly) && !searching,
+            show_outdated: !self.is_on(Toggle::HideOutdated),
             show_hidden: self.show_hidden,
             query: self.query.clone(),
             sort: self.active_sort(),
@@ -291,7 +330,7 @@ impl App {
         }
         self.sel = selected_id.and_then(|id| self.stories.iter().position(|s| s.id == id));
         if self.sel.is_none() {
-            self.body.clear();
+            self.article.clear();
         }
     }
 
@@ -300,7 +339,7 @@ impl App {
     fn reload_keeping_open(&mut self) {
         let open = self.selected().cloned();
         let old_pos = self.sel;
-        let body = self.body.clone();
+        let article = self.article.clone();
         self.reload_stories();
         if let (None, Some(s)) = (self.sel, open) {
             let title = |id: &str| self.feed_title(id).to_lowercase();
@@ -317,7 +356,7 @@ impl App {
             let pos = pos.unwrap_or(self.stories.len()).min(self.stories.len());
             self.stories.insert(pos, s);
             self.sel = Some(pos);
-            self.body = body;
+            self.article = article;
         }
     }
 
@@ -334,7 +373,8 @@ impl App {
         self.sel = Some(idx);
         self.show_share = false;
         let story = &mut self.stories[idx];
-        self.body = html2text::from_read(story.content.as_bytes(), 400).unwrap_or_else(|_| story.content.clone());
+        self.article = article::parse(&story.content, &story.url);
+        self.similar = self.db.similar(&story.id).unwrap_or_default();
         if !story.read {
             story.read = true;
             let _ = self.db.set_read(&story.id, true);
@@ -348,10 +388,29 @@ impl App {
         } else if top + ROW_HEIGHT > y + self.list_height {
             y = top + ROW_HEIGHT - self.list_height;
         }
+        let pictures = self.load_pictures();
         Task::batch([
+            pictures,
             operation::snap_to(READER_ID, RelativeOffset::START),
             operation::scroll_to(LIST_ID, AbsoluteOffset { x: 0.0, y }),
         ])
+    }
+
+    fn load_pictures(&mut self) -> Task<Message> {
+        if !self.is_on(Toggle::Pictures) {
+            self.pictures.stop();
+            return Task::none();
+        }
+        self.pictures.load(&self.article).map(|(url, picture)| Message::PictureLoaded(url, picture))
+    }
+
+    /// Öffnet einen Link im Browser. Feeds sind fremde Daten, daher nur Weblinks.
+    fn open_url(&mut self, url: &str) {
+        if !share::is_web_link(url) {
+            self.status = "Das ist kein gültiger Weblink".into();
+        } else if let Err(e) = open::that_detached(url) {
+            self.status = format!("Link lässt sich nicht öffnen: {e}");
+        }
     }
 
     fn select_nav(&mut self, idx: usize) -> Task<Message> {
@@ -361,15 +420,6 @@ impl App {
         self.reload_nav();
         self.reload_stories();
         operation::snap_to(LIST_ID, RelativeOffset::START)
-    }
-
-    fn set_unread_only(&mut self, on: bool) -> Task<Message> {
-        self.unread_only = on;
-        self.now = Instant::now();
-        self.slider.set(on, self.now);
-        let _ = self.db.set_kv(UNREAD_ONLY_KEY, if on { "1" } else { "0" });
-        self.status = if on { "Gelesenes ausgeblendet" } else { "Alle Artikel und Blogs" }.into();
-        self.select_nav(self.nav_idx)
     }
 
     fn set_sort(&mut self, sort: Sort) -> Task<Message> {
@@ -480,11 +530,8 @@ impl App {
     }
 
     fn open_link(&mut self) {
-        let Some(s) = self.selected() else { return };
-        if !share::is_web_link(&s.url) {
-            self.status = "Dieser Artikel hat keinen gültigen Weblink".into();
-        } else if let Err(e) = open::that_detached(&s.url) {
-            self.status = format!("Link lässt sich nicht öffnen: {e}");
+        if let Some(url) = self.selected().map(|s| s.url.clone()) {
+            self.open_url(&url);
         }
     }
 
@@ -495,9 +542,15 @@ impl App {
         if modifiers.control() || modifiers.alt() || !matches!(self.screen, Screen::Main) {
             return Task::none();
         }
-        if self.show_help {
-            if matches!(modified_key.as_ref(), Key::Character("?") | Key::Named(Named::Escape | Named::F1)) {
-                self.show_help = false;
+        if let Some(dialog) = self.dialog {
+            let close = match modified_key.as_ref() {
+                Key::Named(Named::Escape) => true,
+                Key::Character("?") | Key::Named(Named::F1) => dialog == Dialog::Help,
+                Key::Character(",") => dialog == Dialog::Settings,
+                _ => false,
+            };
+            if close {
+                self.dialog = None;
             }
             return Task::none();
         }
@@ -517,19 +570,22 @@ impl App {
             Key::Character("s") => self.toggle_star(),
             Key::Character("z") => self.snooze(),
             Key::Character("c") => return self.share(share::Target::Link),
+            Key::Character("b") => return self.flip(Toggle::Pictures),
+            Key::Character("e") => self.show_similar = !self.show_similar,
+            Key::Character(",") => self.dialog = Some(Dialog::Settings),
             Key::Character("+") => self.change_font_size(1),
             Key::Character("-") => self.change_font_size(-1),
             Key::Character("t") => return self.set_sort(next_sort(self.active_sort())),
             Key::Character("A") => self.mark_all_read(),
             Key::Character("r") => return self.start_sync(),
-            Key::Character("u") => return self.set_unread_only(!self.unread_only),
+            Key::Character("u") => return self.flip(Toggle::UnreadOnly),
             Key::Character("h") => {
                 self.show_hidden = !self.show_hidden;
                 self.status =
                     if self.show_hidden { "Ausgeblendete werden angezeigt" } else { "Ausgeblendete versteckt" }.into();
                 self.reload_stories();
             }
-            Key::Character("?") | Key::Named(Named::F1) => self.show_help = true,
+            Key::Character("?") | Key::Named(Named::F1) => self.dialog = Some(Dialog::Help),
             Key::Character("/") => {
                 return Task::batch([operation::focus(SEARCH_ID), operation::select_all(SEARCH_ID)]);
             }
@@ -546,6 +602,143 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    // ---------- Schalter und Einstellungen ----------
+
+    fn is_on(&self, t: Toggle) -> bool {
+        self.sliders[t as usize].is_on()
+    }
+
+    pub fn view_toggle(&self, t: Toggle) -> Element<'_, Message> {
+        self.sliders[t as usize].view(self.now, move |e| Message::Slider(t, e))
+    }
+
+    /// Schaltet um, speichert die Stellung und wendet sie sofort an.
+    fn set_toggle(&mut self, t: Toggle, on: bool) -> Task<Message> {
+        self.now = Instant::now();
+        self.sliders[t as usize].set(on, self.now);
+        match t.key() {
+            Some(key) => {
+                let _ = self.db.set_kv(key, if on { "1" } else { "0" });
+            }
+            None => {
+                self.cfg.retention.keep_starred = on;
+                self.save_config();
+            }
+        }
+        match t {
+            Toggle::UnreadOnly => {
+                self.status = if on { "Gelesenes ausgeblendet" } else { "Alle Artikel und Blogs" }.into();
+                self.select_nav(self.nav_idx)
+            }
+            Toggle::Pictures => {
+                self.status = if on { "Bilder an" } else { "Bilder aus" }.into();
+                self.load_pictures()
+            }
+            Toggle::HideOutdated => {
+                self.reload_nav();
+                self.reload_keeping_open();
+                Task::none()
+            }
+            Toggle::Similar | Toggle::KeepStarred => Task::none(),
+        }
+    }
+
+    fn flip(&mut self, t: Toggle) -> Task<Message> {
+        self.set_toggle(t, !self.is_on(t))
+    }
+
+    fn save_config(&mut self) {
+        if let Err(e) = self.cfg.save() {
+            self.status = format!("Einstellung nicht gespeichert: {e:#}");
+        }
+    }
+
+    pub fn font_step(&self, by: i32) -> Option<Message> {
+        FONT_SIZES.contains(&self.font_size.saturating_add_signed(by)).then_some(Message::FontSize(by))
+    }
+
+    // ---------- Doppelte und ähnliche Artikel ----------
+
+    fn load_relations(&mut self) {
+        self.similar_counts = self.db.similar_counts().unwrap_or_default();
+        self.outdated_counts = self.db.outdated_counts().unwrap_or_default();
+        self.load_similar();
+    }
+
+    fn load_similar(&mut self) {
+        self.similar = self.selected().and_then(|s| self.db.similar(&s.id).ok()).unwrap_or_default();
+    }
+
+    /// Öffnet einen Artikel, der nicht in der Liste stehen muss.
+    fn open_similar(&mut self, idx: usize) -> Task<Message> {
+        let Some(story) = self.similar.get(idx).cloned() else { return Task::none() };
+        let pos = self.stories.iter().position(|s| s.id == story.id).unwrap_or_else(|| {
+            let pos = self.sel.map_or(0, |i| i + 1).min(self.stories.len());
+            self.stories.insert(pos, story);
+            pos
+        });
+        self.select_story(pos)
+    }
+
+    fn mark_similar_read(&mut self) {
+        let mut n = 0;
+        for s in self.similar.iter_mut().filter(|s| !s.read) {
+            if self.db.set_read(&s.id, true).is_ok() {
+                s.read = true;
+                n += 1;
+            }
+        }
+        let read: Vec<&str> = self.similar.iter().filter(|s| s.read).map(|s| s.id.as_str()).collect();
+        self.stories.iter_mut().filter(|s| read.contains(&s.id.as_str())).for_each(|s| s.read = true);
+        self.status = format!("{n} ähnliche Artikel als gelesen markiert");
+        self.reload_nav();
+    }
+
+    fn view_similar(&self) -> Element<'_, Message> {
+        let items = self.similar.iter().enumerate().map(|(i, s)| {
+            let color = if s.read { style::DIM } else { style::TEXT };
+            let title = text(decode_entities(&s.title)).size(13).color(color).wrapping(text::Wrapping::None);
+            let feed = text(self.feed_title(&s.feed_id)).size(12).color(style::DIM).wrapping(text::Wrapping::None);
+            let line = row![
+                container(Space::new().width(8).height(8)).style(style::dot(!s.read)),
+                self.icon(&s.feed_id),
+                container(title).width(Fill).clip(true),
+                container(feed).max_width(150).clip(true),
+            ]
+            .spacing(9)
+            .align_y(iced::Alignment::Center);
+            button(line).width(Fill).padding([6, 8]).style(style::list_row(false)).on_press(Message::OpenSimilar(i)).into()
+        });
+        let unread = self.similar.iter().any(|s| !s.read);
+        let head = row![
+            text("Zum selben Thema").size(13).font(BOLD).width(Fill),
+            tool("Alle als gelesen", false, unread.then_some(Message::MarkSimilarRead)),
+        ]
+        .padding(iced::padding::left(8))
+        .align_y(iced::Alignment::Center);
+        container(column![head, column(items)].spacing(4)).padding(8).style(style::keycap).into()
+    }
+
+    /// Fenster über der Oberfläche, Klick daneben oder Esc schließt es.
+    fn view_dialog(&self, dialog: Dialog) -> Element<'_, Message> {
+        let (title, content): (_, Element<'_, Message>) = match dialog {
+            Dialog::Help => {
+                let list = container(shortcut_list()).padding(iced::padding::right(16));
+                ("Tastenkürzel", scrollable(list).direction(slim()).style(style::scroll).into())
+            }
+            Dialog::Settings => ("Einstellungen", settings::view(self)),
+        };
+        let close = Message::Dialog(None);
+        let head = row![
+            text(title).size(20).font(BOLD).width(Fill),
+            button(text("Schließen (Esc)").size(12)).padding([6, 12]).style(style::soft).on_press(close.clone()),
+        ]
+        .align_y(iced::Alignment::Center);
+        let card = container(column![head, content].spacing(18)).padding(24).max_width(560).style(style::dialog);
+        // Klicks im Fenster selbst schließen es nicht.
+        opaque(mouse_area(container(opaque(card)).center(Fill).padding(30).style(style::backdrop)).on_press(close))
     }
 
     // ---------- Update ----------
@@ -585,16 +778,24 @@ impl App {
                 }
                 self.reload_nav();
                 self.reload_keeping_open();
+                self.load_relations();
             }
-            Message::SetUnreadOnly(on) => return self.set_unread_only(on),
-            Message::Slider(e) => {
+            Message::SetToggle(t, on) => return self.set_toggle(t, on),
+            Message::SetNumber(n, up) => {
+                n.step(&mut self.cfg, up);
+                self.save_config();
+            }
+            Message::Slider(t, e) => {
                 self.now = Instant::now();
-                if let Some(on) = self.slider.update(e, self.now) {
-                    return self.set_unread_only(on);
+                if let Some(on) = self.sliders[t as usize].update(e, self.now) {
+                    return self.set_toggle(t, on);
                 }
             }
             Message::Frame(at) => self.now = at,
-            Message::ToggleHelp => self.show_help = !self.show_help,
+            Message::Dialog(d) => self.dialog = d,
+            Message::ToggleSimilar => self.show_similar = !self.show_similar,
+            Message::OpenSimilar(i) => return self.open_similar(i),
+            Message::MarkSimilarRead => self.mark_similar_read(),
             Message::SetSort(s) => return self.set_sort(s),
             Message::ToggleRead => self.toggle_read(),
             Message::ToggleStar => self.toggle_star(),
@@ -602,6 +803,8 @@ impl App {
             Message::ToggleShare => self.show_share = !self.show_share,
             Message::Share(t) => return self.share(t),
             Message::FontSize(by) => self.change_font_size(by),
+            Message::PictureLoaded(url, picture) => self.pictures.insert(url, picture),
+            Message::OpenUrl(url) => self.open_url(&url),
             Message::LoginUser(u) => {
                 if let Screen::Login(f) = &mut self.screen {
                     f.user = u;
@@ -706,7 +909,10 @@ impl App {
         .height(Fill);
 
         let main = column![top, body, self.view_footer()].spacing(10).padding(12);
-        if self.show_help { stack![main, self.view_help_dialog()].into() } else { main.into() }
+        match self.dialog {
+            Some(d) => stack![main, self.view_dialog(d)].into(),
+            None => main.into(),
+        }
     }
 
     /// Runder Pfeil, der sich während der Synchronisierung dreht.
@@ -725,15 +931,14 @@ impl App {
             .padding(8)
             .on_press_maybe((!self.syncing).then_some(Message::Sync))
             .style(style::soft);
-        let hint = if self.syncing { "Synchronisiere …" } else { "Synchronisieren (r)" };
-        let hint = container(text(hint).size(12)).padding([5, 9]).style(style::keycap);
-        tooltip(button, hint, tooltip::Position::Left).gap(6).into()
+        let label = if self.syncing { "Synchronisiere …" } else { "Synchronisieren (r)" };
+        tooltip(button, hint(label), tooltip::Position::Left).gap(6).into()
     }
 
     /// Untere Zeile: Schieberegler, Statusmeldung, Tastenkürzel.
     fn view_footer(&self) -> Element<'_, Message> {
         let label = mouse_area(text("Gelesenes ausblenden").size(13).wrapping(text::Wrapping::None))
-            .on_press(Message::SetUnreadOnly(!self.unread_only))
+            .on_press(Message::SetToggle(Toggle::UnreadOnly, !self.is_on(Toggle::UnreadOnly)))
             .interaction(iced::mouse::Interaction::Pointer);
         let mut status = self.status.clone();
         if self.show_hidden {
@@ -744,31 +949,23 @@ impl App {
         let help = button(row![keycap("?"), text("Tastenkürzel").size(13)].spacing(8).align_y(iced::Alignment::Center))
             .padding([4, 10])
             .style(style::soft)
-            .on_press(Message::ToggleHelp);
+            .on_press(Message::Dialog(Some(Dialog::Help)));
+        let gear = svg(self.settings_icon.clone())
+            .width(19)
+            .height(19)
+            .style(|_, _| svg::Style { color: Some(style::ACCENT) });
+        let gear = button(gear).padding([5, 6]).style(style::soft).on_press(Message::Dialog(Some(Dialog::Settings)));
+        let gear = tooltip(gear, hint("Einstellungen (,)"), tooltip::Position::Top).gap(6);
         row![
-            self.slider.view(self.now, Message::Slider),
+            self.view_toggle(Toggle::UnreadOnly),
             label,
             container(status).width(Fill).padding([0, 14]).clip(true),
             help,
+            gear,
         ]
         .spacing(10)
         .align_y(iced::Alignment::Center)
         .into()
-    }
-
-    fn view_help_dialog(&self) -> Element<'_, Message> {
-        let head = row![
-            text("Tastenkürzel").size(20).font(BOLD).width(Fill),
-            button(text("Schließen (Esc)").size(12)).padding([6, 12]).style(style::soft).on_press(Message::ToggleHelp),
-        ]
-        .align_y(iced::Alignment::Center);
-        let list = scrollable(container(shortcut_list()).padding(iced::padding::right(14))).style(style::scroll);
-        let card = container(column![head, list].spacing(18)).padding(24).max_width(540).style(style::dialog);
-        // Klick neben das Fenster schließt es, Klicks darin nicht.
-        opaque(
-            mouse_area(container(opaque(card)).center(Fill).padding(30).style(style::backdrop))
-                .on_press(Message::ToggleHelp),
-        )
     }
 
     fn view_nav(&self) -> Element<'_, Message> {
@@ -824,9 +1021,11 @@ impl App {
             Some(Nav::Feed(f, _)) => &f.title,
             _ => "Alle Artikel",
         };
+        let more = if self.stories.len() >= DEFAULT_LIMIT as usize { "+" } else { "" };
+        let count = format!("{}{more} Artikel", self.stories.len());
         let head = row![
             container(text(title).size(17).font(BOLD).wrapping(text::Wrapping::None)).width(Fill).clip(true),
-            text(format!("{} Artikel", self.stories.len())).size(12).color(style::DIM),
+            text(count).size(12).color(style::DIM),
         ]
         .spacing(10)
         .padding([6, 12])
@@ -836,7 +1035,7 @@ impl App {
         if self.stories.is_empty() {
             let msg = if !self.query.is_empty() {
                 "Keine Treffer"
-            } else if self.unread_only {
+            } else if self.is_on(Toggle::UnreadOnly) {
                 "Alles gelesen"
             } else {
                 "Keine Artikel in dieser Ansicht"
@@ -860,7 +1059,14 @@ impl App {
                 .color(style::DIM)
                 .wrapping(text::Wrapping::None);
             let dot = container(Space::new().width(8).height(8)).style(style::dot(!s.read));
-            let content = row![dot, self.icon(&s.feed_id), column![title, meta].spacing(4).width(Fill).clip(true)]
+            let mut badges = row![].spacing(4);
+            if self.outdated_counts.contains_key(&s.id) {
+                badges = badges.push(badge("Update".into()));
+            }
+            if let Some(n) = self.similar_counts.get(&s.id).filter(|_| self.is_on(Toggle::Similar)) {
+                badges = badges.push(badge(format!("≈ {n}")));
+            }
+            let content = row![dot, self.icon(&s.feed_id), column![title, meta].spacing(4).width(Fill).clip(true), badges]
                 .spacing(10)
                 .align_y(iced::Alignment::Center);
             button(content)
@@ -891,6 +1097,11 @@ impl App {
             return slim_scroll(container(hint).center_x(Fill).padding(28)).into();
         };
         let mut meta = vec![fmt_date(s.published)];
+        match self.outdated_counts.get(&s.id) {
+            Some(1) => meta.push("aktualisierte Fassung".into()),
+            Some(n) => meta.push(format!("aktualisierte Fassung, ersetzt {n} frühere")),
+            None => {}
+        }
         if !s.author.is_empty() {
             meta.push(s.author.clone());
         }
@@ -902,10 +1113,13 @@ impl App {
             .align_y(iced::Alignment::Center);
         let content = column![
             source,
-            text(decode_entities(&s.title)).size(26).font(BOLD).line_height(1.25),
+            button(text(decode_entities(&s.title)).size(26).font(BOLD).line_height(1.25))
+                .padding(0)
+                .style(style::title_link)
+                .on_press(Message::OpenLink),
             text(meta.join(" · ")).size(12).color(style::DIM),
             Space::new().height(4),
-            text(&self.body).size(self.font_size).line_height(1.6),
+            article_view::view(&self.article, self.font_size as f32, self.is_on(Toggle::Pictures).then_some(&self.pictures)),
         ]
         .spacing(12)
         .max_width(760);
@@ -916,19 +1130,27 @@ impl App {
     /// Leiste über dem Artikel; „Teilen“ klappt eine zweite Zeile auf.
     fn view_reader_tools(&self, s: &Story) -> Element<'_, Message> {
         let main = row![
-            tool("Im Browser öffnen", false, Some(Message::OpenLink)),
             tool(if s.starred { "★ Gemerkt" } else { "☆ Merken" }, s.starred, Some(Message::ToggleStar)),
             tool("Aufschieben", false, Some(Message::Snooze)),
             tool("Teilen", self.show_share, Some(Message::ToggleShare)),
-            tool("A−", false, (self.font_size > *FONT_SIZES.start()).then_some(Message::FontSize(-1))),
-            tool("A+", false, (self.font_size < *FONT_SIZES.end()).then_some(Message::FontSize(1))),
+            tool("A−", false, self.font_step(-1)),
+            tool("A+", false, self.font_step(1)),
         ]
-        .spacing(6)
-        .wrap();
-        let mut tools = column![main].spacing(6).padding([4, 6]);
+        .spacing(6);
+        let similar = !self.similar.is_empty() && self.is_on(Toggle::Similar);
+        let main = if similar {
+            let label = format!("≈ Ähnliche ({})", self.similar.len());
+            main.push(tool(&label, self.show_similar, Some(Message::ToggleSimilar)))
+        } else {
+            main
+        };
+        let mut tools = column![main.wrap()].spacing(6).padding([4, 6]);
         if self.show_share {
             let targets = share::TARGETS.iter().map(|(t, label)| tool(label, false, Some(Message::Share(*t))));
             tools = tools.push(row(targets).spacing(6).wrap());
+        }
+        if similar && self.show_similar {
+            tools = tools.push(self.view_similar());
         }
         tools.into()
     }
@@ -970,19 +1192,39 @@ fn sync_icons() -> Vec<svg::Handle> {
     (0..SYNC_FRAMES).map(frame).collect()
 }
 
+fn slim() -> scrollable::Direction {
+    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(6).scroller_width(6))
+}
+
+/// Beschriftung, die beim Darüberfahren erscheint.
+fn hint(label: &str) -> Element<'_, Message> {
+    container(text(label).size(12)).padding([5, 9]).style(style::keycap).into()
+}
+
+/// Kleine Marke rechts in einer Artikelzeile.
+fn badge<'a>(label: String) -> Element<'a, Message> {
+    container(text(label).size(11).color(style::ACCENT).wrapping(text::Wrapping::None))
+        .padding([2, 7])
+        .style(style::badge)
+        .into()
+}
+
+fn keycap_button(label: &str, on_press: Option<Message>) -> Element<'_, Message> {
+    button(text(label).size(14)).padding([3, 10]).style(style::tool(false)).on_press_maybe(on_press).into()
+}
+
 /// Senkrechter Scrollbereich mit schmalem Balken.
 fn slim_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scrollable<'a, Message> {
-    let bar = scrollable::Scrollbar::new().width(6).scroller_width(6);
     scrollable(content)
-        .direction(scrollable::Direction::Vertical(bar))
+        .direction(slim())
         .style(style::scroll)
         .width(Fill)
         .height(Fill)
 }
 
 /// Kleiner Knopf in den Leisten über Liste und Artikel.
-fn tool(label: &str, active: bool, on_press: Option<Message>) -> Element<'_, Message> {
-    button(text(label).size(12).wrapping(text::Wrapping::None))
+fn tool<'a>(label: &str, active: bool, on_press: Option<Message>) -> Element<'a, Message> {
+    button(text(label.to_string()).size(12).wrapping(text::Wrapping::None))
         .padding([5, 9])
         .style(style::tool(active))
         .on_press_maybe(on_press)

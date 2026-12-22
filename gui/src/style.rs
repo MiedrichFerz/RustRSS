@@ -148,3 +148,14 @@ pub fn tool(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
         }
     }
 }
+
+/// Einfarbige Linie (Trennstrich, Balken neben Zitaten).
+pub fn line(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style { background: Some(color.into()), border: border::rounded(2), ..Default::default() }
+}
+
+/// Überschrift, die sich anklicken lässt.
+pub fn title_link(_: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style { text_color: if hovered { ACCENT } else { TEXT }, ..Default::default() }
+}

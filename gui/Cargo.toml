@@ -6,13 +6,14 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
-html2text = "0.17.4"
 iced = { version = "0.14.0", features = ["tokio", "image", "svg"] }
+image = "0.25"
 open = "5.4.5"
 reader-core = { version = "0.1.0", path = "../core" }
 reader-home = { version = "0.1.0", path = "../home" }
 reader-newsblur = { version = "0.1.0", path = "../newsblur" }
-tokio = { version = "1.55.0", features = ["rt"] }
+reqwest = { version = "0.13.5", features = ["gzip"] }
+tokio = { version = "1.55.0", features = ["rt", "sync"] }
 
 [target."cfg(windows)".build-dependencies]
 winresource = "0.1.34"
