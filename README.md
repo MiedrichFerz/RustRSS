@@ -114,10 +114,11 @@ den Port ins Internet freizugeben.
 | `s` | merken |
 | `z` | aufschieben (Standard 3 Tage) |
 | `/` | Suche, Enter springt zum ersten Treffer, Esc leert die Suche |
-| `u` | gelesene Artikel und Blogs ohne neue Artikel aus-/einblenden (auch als Schalter oben rechts) |
+| `u` | gelesene Artikel und Blogs ohne neue Artikel aus-/einblenden (auch als Schieberegler unten links) |
 | `h` | negativ trainierte Artikel ein-/ausblenden |
 | `A` `A` | alles in der Ansicht als gelesen (zweimal drücken) |
 | `r` | jetzt synchronisieren |
+| `?`, F1 | Übersicht der Tastenkürzel |
 
 ## Cache und Aufbewahrung
 Der lokale Cache entscheidet über „gelesen“. Artikel, die NewsBlur nach ~14 Tagen

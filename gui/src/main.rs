@@ -1,11 +1,17 @@
 //! iced-Oberfläche: Feeds links, Artikelliste in der Mitte, Lese-Ansicht rechts.
-//! Komplett per Tastatur bedienbar (siehe `HELP`).
+//! Komplett per Tastatur bedienbar (siehe `SHORTCUTS`).
+
+mod slider;
+mod style;
 
 use base64::Engine;
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
-use iced::widget::{button, column, container, image, row, scrollable, text, text_input, toggler, Space};
-use iced::{font, time, window, Element, Fill, Font, Length, Subscription, Task, Theme};
+use iced::time::Instant;
+use iced::widget::{
+    button, column, container, image, mouse_area, opaque, row, scrollable, stack, text, text_input, Space,
+};
+use iced::{font, time, window, Element, Fill, Font, Subscription, Task, Theme};
 use reader_core::text::decode_entities;
 use reader_core::{now, sync::sync, Config, Db, Feed, Story, StoryFilter};
 use std::collections::HashMap;
@@ -13,26 +19,43 @@ use reader_newsblur::NewsBlur;
 use std::time::Duration;
 
 use reader_home::SESSION_KEY;
+use slider::Slider;
 
 /// Merkt sich die Stellung des Schalters „Gelesenes ausblenden“.
 const UNREAD_ONLY_KEY: &str = "gui_unread_only";
-const ROW_HEIGHT: f32 = 52.0;
+const ROW_HEIGHT: f32 = 58.0;
 const SEARCH_ID: &str = "search";
 const LIST_ID: &str = "list";
 const READER_ID: &str = "reader";
 const NO_FOCUS: &str = "none";
 
-const HELP: &str = "j/k Artikel · J/K Feed · o öffnen · m gelesen · s merken · z aufschieben · \
-                    / suchen · u Gelesenes aus-/einblenden · h ausgeblendete · A alle gelesen · r sync";
+const SHORTCUTS: &[(&[&str], &str)] = &[
+    (&["j", "k"], "nächster / vorheriger Artikel"),
+    (&["J", "K"], "nächster / vorheriger Blog"),
+    (&["Leertaste"], "im Artikel weiterblättern"),
+    (&["o", "Enter"], "im Browser öffnen"),
+    (&["m"], "gelesen / ungelesen"),
+    (&["s"], "merken"),
+    (&["z"], "aufschieben"),
+    (&["A", "A"], "alles in der Ansicht als gelesen markieren"),
+    (&["u"], "Gelesenes aus- / einblenden"),
+    (&["h"], "negativ trainierte Artikel zeigen / verstecken"),
+    (&["/"], "suchen"),
+    (&["Esc"], "Suche leeren"),
+    (&["r"], "synchronisieren"),
+    (&["?"], "diese Übersicht"),
+];
+
+const LOGO: &[u8] = include_bytes!("../assets/icon.png");
 
 fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title(App::title)
         .subscription(App::subscription)
-        .theme(|_: &App| Theme::TokyoNightStorm)
+        .theme(|app: &App| app.theme.clone())
         .window(window::Settings {
             size: iced::Size::new(1400.0, 860.0),
-            icon: window::icon::from_file_data(include_bytes!("../assets/icon.png"), None).ok(),
+            icon: window::icon::from_file_data(LOGO, None).ok(),
             ..Default::default()
         })
         .run()
@@ -83,6 +106,12 @@ struct App {
     status: String,
     /// Dekodierte Feed-Icons, nach Feed-ID.
     icons: HashMap<String, image::Handle>,
+    logo: image::Handle,
+    theme: Theme,
+    slider: Slider,
+    /// Zeitpunkt des letzten Bildes, für die Animation des Schiebereglers.
+    now: Instant,
+    show_help: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +124,9 @@ enum Message {
     ListScrolled(scrollable::Viewport),
     OpenLink,
     SetUnreadOnly(bool),
+    Slider(slider::Event),
+    Frame(Instant),
+    ToggleHelp,
     Sync,
     Synced(Result<String, String>),
     LoginUser(String),
@@ -130,8 +162,13 @@ impl App {
             list_height: 600.0,
             syncing: false,
             confirm_mark_all: false,
-            status: HELP.into(),
+            status: String::new(),
             icons: HashMap::new(),
+            logo: image::Handle::from_bytes(LOGO),
+            theme: style::theme(),
+            slider: Slider::new(unread_only),
+            now: Instant::now(),
+            show_help: false,
         };
         app.reload_nav();
         app.reload_stories();
@@ -145,13 +182,15 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let keys = keyboard::listen().map(Message::Key);
+        let mut subs = vec![keyboard::listen().map(Message::Key)];
         let minutes = self.cfg.sync.interval_minutes;
         if minutes > 0 && matches!(self.screen, Screen::Main) {
-            Subscription::batch([keys, time::every(Duration::from_secs(minutes * 60)).map(|_| Message::Sync)])
-        } else {
-            keys
+            subs.push(time::every(Duration::from_secs(minutes * 60)).map(|_| Message::Sync));
         }
+        if self.slider.is_animating(self.now) {
+            subs.push(window::frames().map(Message::Frame));
+        }
+        Subscription::batch(subs)
     }
 
     // ---------- Daten laden ----------
@@ -268,6 +307,8 @@ impl App {
 
     fn set_unread_only(&mut self, on: bool) -> Task<Message> {
         self.unread_only = on;
+        self.now = Instant::now();
+        self.slider.set(on, self.now);
         let _ = self.db.set_kv(UNREAD_ONLY_KEY, if on { "1" } else { "0" });
         self.status = if on { "Gelesenes ausgeblendet" } else { "Alle Artikel und Blogs" }.into();
         self.select_nav(self.nav_idx)
@@ -359,6 +400,12 @@ impl App {
         if modifiers.control() || modifiers.alt() || !matches!(self.screen, Screen::Main) {
             return Task::none();
         }
+        if self.show_help {
+            if matches!(modified_key.as_ref(), Key::Character("?") | Key::Named(Named::Escape | Named::F1)) {
+                self.show_help = false;
+            }
+            return Task::none();
+        }
         let is_mark_all = matches!(&modified_key, Key::Character(c) if c.as_str() == "A");
         if !is_mark_all {
             self.confirm_mark_all = false;
@@ -383,6 +430,7 @@ impl App {
                     if self.show_hidden { "Ausgeblendete werden angezeigt" } else { "Ausgeblendete versteckt" }.into();
                 self.reload_stories();
             }
+            Key::Character("?") | Key::Named(Named::F1) => self.show_help = true,
             Key::Character("/") => {
                 return Task::batch([operation::focus(SEARCH_ID), operation::select_all(SEARCH_ID)]);
             }
@@ -437,6 +485,14 @@ impl App {
                 self.reload_keeping_open();
             }
             Message::SetUnreadOnly(on) => return self.set_unread_only(on),
+            Message::Slider(e) => {
+                self.now = Instant::now();
+                if let Some(on) = self.slider.update(e, self.now) {
+                    return self.set_unread_only(on);
+                }
+            }
+            Message::Frame(at) => self.now = at,
+            Message::ToggleHelp => self.show_help = !self.show_help,
             Message::LoginUser(u) => {
                 if let Screen::Login(f) = &mut self.screen {
                     f.user = u;
@@ -486,94 +542,142 @@ impl App {
     }
 
     fn view_login<'a>(&'a self, f: &'a LoginForm) -> Element<'a, Message> {
-        let idle = !f.busy;
-        let password = column![
-            text_input("Benutzername", &f.user).on_input(Message::LoginUser).on_submit(Message::LoginSubmit),
+        let form = column![
+            row![image(self.logo.clone()).width(44).height(44), text("Bei NewsBlur anmelden").size(24).font(BOLD)]
+                .spacing(14)
+                .align_y(iced::Alignment::Center),
+            text_input("Benutzername", &f.user)
+                .on_input(Message::LoginUser)
+                .on_submit(Message::LoginSubmit)
+                .padding(10)
+                .style(style::input),
             text_input("Passwort", &f.pass)
                 .secure(true)
                 .on_input(Message::LoginPass)
-                .on_submit(Message::LoginSubmit),
-            button("Anmelden").on_press_maybe(idle.then_some(Message::LoginSubmit)),
-        ]
-        .spacing(8);
-
-        let form = column![
-            text("Bei NewsBlur anmelden").size(24),
-            password,
+                .on_submit(Message::LoginSubmit)
+                .padding(10)
+                .style(style::input),
+            button("Anmelden")
+                .padding([9, 18])
+                .style(style::accent)
+                .on_press_maybe((!f.busy).then_some(Message::LoginSubmit)),
+            text(&self.status).size(13).color(style::ACCENT),
             text("Gespeichert wird nur die Sitzung, nie das Passwort. Per Google registriert? Dann in den \
                   NewsBlur-Einstellungen ein Passwort setzen. Alternativ einen Homeserver in der \
                   config.toml eintragen (siehe README).")
-            .size(12),
-            text(&self.status).size(13),
+            .size(12)
+            .color(style::DIM),
         ]
-        .spacing(22)
-        .max_width(460);
-        container(scrollable(container(form).center_x(Fill).padding(20))).center(Fill).into()
+        .spacing(14);
+        let card = container(form).padding(28).max_width(460).style(style::dialog);
+        container(scrollable(container(card).center_x(Fill).padding(20))).center(Fill).into()
     }
 
     fn view_main(&self) -> Element<'_, Message> {
         let top = row![
-            text_input("Suchen (/) …", &self.query)
+            text_input("Artikel durchsuchen …", &self.query)
                 .id(SEARCH_ID)
                 .on_input(Message::Query)
                 .on_submit(Message::QuerySubmit)
-                .width(Length::FillPortion(3)),
-            toggler(self.unread_only)
-                .label("Gelesenes ausblenden (u)")
-                .text_size(13)
-                .size(18)
-                .on_toggle(Message::SetUnreadOnly),
-            text(if self.show_hidden { "inkl. ausgeblendete" } else { "" }).size(13),
-            button(if self.syncing { "Sync …" } else { "Sync (r)" })
+                .padding([9, 14])
+                .size(14)
+                .style(style::input)
+                .width(Fill),
+            button(text(if self.syncing { "Synchronisiere …" } else { "Synchronisieren" }).size(13))
+                .padding([9, 14])
                 .on_press_maybe((!self.syncing).then_some(Message::Sync))
-                .style(button::secondary),
+                .style(style::soft),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(iced::Alignment::Center);
 
         let body = row![
-            container(self.view_nav()).width(260),
-            container(self.view_list()).width(440),
-            container(self.view_reader()).width(Fill),
+            container(self.view_nav()).padding(8).width(270).height(Fill).style(style::panel),
+            container(self.view_list()).padding(8).width(440).height(Fill).style(style::panel),
+            container(self.view_reader()).padding(8).width(Fill).height(Fill).style(style::panel),
         ]
-        .spacing(1)
+        .spacing(10)
         .height(Fill);
 
-        let footer = text(&self.status).size(12);
+        let main = column![top, body, self.view_footer()].spacing(10).padding(12);
+        if self.show_help { stack![main, self.view_help_dialog()].into() } else { main.into() }
+    }
 
-        column![top, body, footer].spacing(8).padding(10).into()
+    /// Untere Zeile: Schieberegler, Statusmeldung, Tastenkürzel.
+    fn view_footer(&self) -> Element<'_, Message> {
+        let label = mouse_area(text("Gelesenes ausblenden").size(13).wrapping(text::Wrapping::None))
+            .on_press(Message::SetUnreadOnly(!self.unread_only))
+            .interaction(iced::mouse::Interaction::Pointer);
+        let mut status = self.status.clone();
+        if self.show_hidden {
+            status.push_str(if status.is_empty() { "" } else { " · " });
+            status.push_str("inkl. ausgeblendete");
+        }
+        let status = text(status).size(12).color(style::DIM).wrapping(text::Wrapping::None);
+        let help = button(row![keycap("?"), text("Tastenkürzel").size(13)].spacing(8).align_y(iced::Alignment::Center))
+            .padding([4, 10])
+            .style(style::soft)
+            .on_press(Message::ToggleHelp);
+        row![
+            self.slider.view(self.now, Message::Slider),
+            label,
+            container(status).width(Fill).padding([0, 14]).clip(true),
+            help,
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center)
+        .into()
+    }
+
+    fn view_help_dialog(&self) -> Element<'_, Message> {
+        let head = row![
+            text("Tastenkürzel").size(20).font(BOLD).width(Fill),
+            button(text("Schließen (Esc)").size(12)).padding([6, 12]).style(style::soft).on_press(Message::ToggleHelp),
+        ]
+        .align_y(iced::Alignment::Center);
+        let list = scrollable(container(shortcut_list()).padding(iced::padding::right(14))).style(style::scroll);
+        let card = container(column![head, list].spacing(18)).padding(24).max_width(540).style(style::dialog);
+        // Klick neben das Fenster schließt es, Klicks darin nicht.
+        opaque(
+            mouse_area(container(opaque(card)).center(Fill).padding(30).style(style::backdrop))
+                .on_press(Message::ToggleHelp),
+        )
     }
 
     fn view_nav(&self) -> Element<'_, Message> {
         let items = self.nav.iter().enumerate().map(|(i, n)| {
+            let sum = |folder: Option<&String>| {
+                self.feeds.iter().filter(|(f, _)| folder.is_none_or(|n| *n == f.folder)).map(|(_, c)| c).sum::<u32>()
+            };
             let (label, count, indent, bold) = match n {
-                Nav::All => ("Alle Artikel".to_string(), None, 0.0, true),
-                Nav::Focus => ("Fokus".to_string(), None, 0.0, true),
-                Nav::Starred => ("Gemerkt".to_string(), None, 0.0, true),
-                Nav::Folder(f) => (f.clone(), None, 0.0, true),
-                Nav::Feed(f, c) => (f.title.clone(), Some(*c), if f.folder.is_empty() { 0.0 } else { 14.0 }, false),
+                Nav::All => ("Alle Artikel", sum(None), 0.0, true),
+                Nav::Focus => ("Fokus", 0, 0.0, true),
+                Nav::Starred => ("Gemerkt", 0, 0.0, true),
+                Nav::Folder(f) => (f.as_str(), sum(Some(f)), 0.0, true),
+                Nav::Feed(f, c) => (f.title.as_str(), *c, if f.folder.is_empty() { 0.0 } else { 12.0 }, false),
             };
             let label = text(label).size(14).wrapping(text::Wrapping::None).font(if bold { BOLD } else { Font::DEFAULT });
             // Titel wird abgeschnitten, der Zähler bleibt immer sichtbar.
             let label = container(label).width(Fill).clip(true);
-            let count = text(count.filter(|c| *c > 0).map(|c| c.to_string()).unwrap_or_default()).size(12);
-            let icon: Element<'_, Message> = match n {
-                Nav::Feed(f, _) => self.icon(&f.id),
-                _ => Space::new().width(0).into(),
+            let count: Element<'_, Message> = if count > 0 {
+                container(text(count).size(11).color(style::ACCENT)).padding([2, 7]).style(style::badge).into()
+            } else {
+                Space::new().into()
             };
-            button(
-                row![Space::new().width(indent), icon, label, count]
-                    .spacing(6)
-                    .align_y(iced::Alignment::Center),
-            )
-            .width(Fill)
-            .padding([4, 8])
-            .style(if i == self.nav_idx { button::primary } else { button::text })
-            .on_press(Message::NavSelect(i))
-            .into()
+            let mut line = row![Space::new().width(indent)].height(Fill).align_y(iced::Alignment::Center);
+            if let Nav::Feed(f, _) = n {
+                line = line.push(self.icon(&f.id)).push(Space::new().width(8));
+            }
+            button(line.push(label).push(count))
+                .width(Fill)
+                .height(32)
+                .padding([0, 8])
+                .style(style::list_row(i == self.nav_idx))
+                .on_press(Message::NavSelect(i))
+                .into()
         });
         // Rechter Rand, damit der Scrollbalken nichts verdeckt.
-        scrollable(column(items).spacing(1).padding(iced::padding::right(12))).height(Fill).into()
+        slim_scroll(column(items).spacing(2).padding(iced::padding::right(12))).into()
     }
 
     /// Icon eines Feeds (16 × 16) oder ein gleich großer Platzhalter.
@@ -585,9 +689,31 @@ impl App {
     }
 
     fn view_list(&self) -> Element<'_, Message> {
+        let title = match self.nav.get(self.nav_idx) {
+            _ if !self.query.trim().is_empty() => "Suchergebnisse",
+            Some(Nav::Focus) => "Fokus",
+            Some(Nav::Starred) => "Gemerkt",
+            Some(Nav::Folder(f)) => f,
+            Some(Nav::Feed(f, _)) => &f.title,
+            _ => "Alle Artikel",
+        };
+        let head = row![
+            container(text(title).size(17).font(BOLD).wrapping(text::Wrapping::None)).width(Fill).clip(true),
+            text(format!("{} Artikel", self.stories.len())).size(12).color(style::DIM),
+        ]
+        .spacing(10)
+        .padding([6, 12])
+        .align_y(iced::Alignment::Center);
+
         if self.stories.is_empty() {
-            let msg = if self.query.is_empty() { "Keine Artikel in dieser Ansicht" } else { "Keine Treffer" };
-            return container(text(msg).size(14)).center(Fill).into();
+            let msg = if !self.query.is_empty() {
+                "Keine Treffer"
+            } else if self.unread_only {
+                "Alles gelesen"
+            } else {
+                "Keine Artikel in dieser Ansicht"
+            };
+            return column![head, container(text(msg).size(14).color(style::DIM)).center(Fill)].into();
         }
         let items = self.stories.iter().enumerate().map(|(i, s)| {
             let marker = match (s.starred, s.score) {
@@ -599,49 +725,64 @@ impl App {
             let title = text(format!("{marker}{}", decode_entities(&s.title)))
                 .size(14)
                 .wrapping(text::Wrapping::None)
+                .color(if s.read { style::DIM } else { style::TEXT })
                 .font(if s.read { Font::DEFAULT } else { BOLD });
-            let meta = text(format!("{} · {}", fmt_date(s.published), self.feed_title(&s.feed_id)))
-                .size(11)
+            let meta = text(format!("{} · {}", self.feed_title(&s.feed_id), fmt_date(s.published)))
+                .size(12)
+                .color(style::DIM)
                 .wrapping(text::Wrapping::None);
-            let content = row![self.icon(&s.feed_id), column![title, meta].spacing(2).width(Fill).clip(true)]
-                .spacing(8)
+            let dot = container(Space::new().width(8).height(8)).style(style::dot(!s.read));
+            let content = row![dot, self.icon(&s.feed_id), column![title, meta].spacing(4).width(Fill).clip(true)]
+                .spacing(10)
                 .align_y(iced::Alignment::Center);
             button(content)
                 .width(Fill)
                 .height(ROW_HEIGHT)
                 .padding([6, 8])
-                .style(if Some(i) == self.sel { button::primary } else { button::text })
+                .style(style::list_row(Some(i) == self.sel))
                 .on_press(Message::StorySelect(i))
                 .into()
         });
-        scrollable(column(items).padding(iced::padding::right(12)))
+        let list = slim_scroll(column(items).padding(iced::padding::right(12)))
             .id(LIST_ID)
-            .on_scroll(Message::ListScrolled)
-            .height(Fill)
-            .into()
+            .on_scroll(Message::ListScrolled);
+        column![head, list].spacing(6).into()
     }
 
     fn view_reader(&self) -> Element<'_, Message> {
         let Some(s) = self.selected() else {
-            return container(text("Artikel mit j/k auswählen").size(14)).center(Fill).into();
+            // Ohne offenen Artikel ist hier Platz für die Tastenkürzel.
+            let hint = column![
+                text("Kein Artikel geöffnet").size(20).font(BOLD),
+                text("Links einen anklicken oder mit der Tastatur loslegen:").size(14).color(style::DIM),
+                Space::new().height(6),
+                shortcut_list(),
+            ]
+            .spacing(8)
+            .max_width(480);
+            return slim_scroll(container(hint).center_x(Fill).padding(28)).into();
         };
-        let mut meta = vec![fmt_date(s.published), self.feed_title(&s.feed_id)];
+        let mut meta = vec![fmt_date(s.published)];
         if !s.author.is_empty() {
             meta.push(s.author.clone());
         }
         if !s.tags.is_empty() {
             meta.push(s.tags.join(", "));
         }
+        let source = row![self.icon(&s.feed_id), text(self.feed_title(&s.feed_id)).size(13).color(style::ACCENT)]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
         let content = column![
-            text(decode_entities(&s.title)).size(24).font(BOLD),
-            text(meta.join(" · ")).size(12),
-            button(text("Im Browser öffnen (o)").size(12)).style(button::secondary).on_press(Message::OpenLink),
-            text(&self.body).size(15),
+            source,
+            text(decode_entities(&s.title)).size(26).font(BOLD).line_height(1.25),
+            text(meta.join(" · ")).size(12).color(style::DIM),
+            button(text("Im Browser öffnen").size(13)).padding([7, 14]).style(style::accent).on_press(Message::OpenLink),
+            Space::new().height(4),
+            text(&self.body).size(16).line_height(1.6),
         ]
-        .spacing(10)
-        .padding([10, 24])
-        .max_width(820);
-        scrollable(content).id(READER_ID).height(Fill).width(Fill).into()
+        .spacing(12)
+        .max_width(760);
+        slim_scroll(container(content).center_x(Fill).padding([20, 28])).id(READER_ID).into()
     }
 
     fn feed_title(&self, id: &str) -> String {
@@ -654,6 +795,30 @@ impl App {
 }
 
 const BOLD: Font = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
+
+/// Senkrechter Scrollbereich mit schmalem Balken.
+fn slim_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scrollable<'a, Message> {
+    let bar = scrollable::Scrollbar::new().width(6).scroller_width(6);
+    scrollable(content)
+        .direction(scrollable::Direction::Vertical(bar))
+        .style(style::scroll)
+        .width(Fill)
+        .height(Fill)
+}
+
+fn keycap(key: &str) -> Element<'_, Message> {
+    container(text(key).size(12).font(BOLD)).padding([3, 8]).style(style::keycap).into()
+}
+
+fn shortcut_list() -> Element<'static, Message> {
+    let lines = SHORTCUTS.iter().map(|(keys, action)| {
+        let keys = row(keys.iter().map(|k| keycap(k))).spacing(5);
+        row![container(keys).width(150), text(*action).size(14).width(Fill)]
+            .align_y(iced::Alignment::Center)
+            .into()
+    });
+    column(lines).spacing(9).into()
+}
 
 /// Baut die Seitenleiste. Mit `hide_empty` fehlen Blogs ohne neue Artikel (und
 /// Ordner, die dadurch leer wären), außer dem gerade geöffneten Eintrag.
