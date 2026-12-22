@@ -1,0 +1,626 @@
+use crate::config::Retention;
+use crate::model::{Feed, Story};
+use crate::now;
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::path::Path;
+
+const SCHEMA: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS feeds (
+    id       TEXT PRIMARY KEY,
+    title    TEXT NOT NULL,
+    folder   TEXT NOT NULL DEFAULT '',
+    site_url TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS stories (
+    id            TEXT PRIMARY KEY,
+    feed_id       TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    author        TEXT NOT NULL DEFAULT '',
+    url           TEXT NOT NULL DEFAULT '',
+    content       TEXT NOT NULL DEFAULT '',
+    tags          TEXT NOT NULL DEFAULT '',
+    published     INTEGER NOT NULL,
+    score         INTEGER NOT NULL DEFAULT 0,
+    read          INTEGER NOT NULL DEFAULT 0,
+    read_at       INTEGER,
+    starred       INTEGER NOT NULL DEFAULT 0,
+    snoozed_until INTEGER,
+    fetched_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS stories_feed ON stories(feed_id, published);
+CREATE INDEX IF NOT EXISTS stories_unread ON stories(read, published);
+
+-- Volltextsuche (SQLite FTS5), synchron gehalten per Trigger.
+CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts USING fts5(
+    title, author, tags, content,
+    content = 'stories', content_rowid = 'rowid',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS stories_ai AFTER INSERT ON stories BEGIN
+    INSERT INTO stories_fts(rowid, title, author, tags, content)
+    VALUES (new.rowid, new.title, new.author, new.tags, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS stories_ad AFTER DELETE ON stories BEGIN
+    INSERT INTO stories_fts(stories_fts, rowid, title, author, tags, content)
+    VALUES ('delete', old.rowid, old.title, old.author, old.tags, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS stories_au AFTER UPDATE OF title, author, tags, content ON stories BEGIN
+    INSERT INTO stories_fts(stories_fts, rowid, title, author, tags, content)
+    VALUES ('delete', old.rowid, old.title, old.author, old.tags, old.content);
+    INSERT INTO stories_fts(rowid, title, author, tags, content)
+    VALUES (new.rowid, new.title, new.author, new.tags, new.content);
+END;
+
+-- Lokale Aktionen, die noch ans Backend gemeldet werden müssen.
+CREATE TABLE IF NOT EXISTS outbox (
+    id         INTEGER PRIMARY KEY,
+    story_id   TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kv (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
+/// Welche Artikel eine Liste zeigen soll.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoryFilter {
+    pub feed_id: Option<String>,
+    pub folder: Option<String>,
+    pub unread_only: bool,
+    /// Nur Artikel mit positiver Bewertung.
+    pub focus_only: bool,
+    pub starred_only: bool,
+    /// Negativ bewertete Artikel mit anzeigen.
+    pub show_hidden: bool,
+    /// Suchbegriffe (Volltext). Leer = keine Suche.
+    pub query: String,
+    pub limit: u32,
+}
+
+/// Aktion in der Outbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Read,
+    Unread,
+    Star,
+    Unstar,
+}
+
+impl Action {
+    fn as_str(self) -> &'static str {
+        match self {
+            Action::Read => "read",
+            Action::Unread => "unread",
+            Action::Star => "star",
+            Action::Unstar => "unstar",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "read" => Action::Read,
+            "unread" => Action::Unread,
+            "star" => Action::Star,
+            "unstar" => Action::Unstar,
+            _ => return None,
+        })
+    }
+}
+
+/// Lokaler Zustand eines Artikels, den der Sync beim Abgleich braucht.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalState {
+    pub read: bool,
+    pub pending: bool,
+}
+
+pub struct Db {
+    conn: Connection,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
+        Ok(Self { conn })
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
+        Ok(Self { conn })
+    }
+
+    // ---------- Schlüssel/Wert ----------
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO kv(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_kv(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    // ---------- Feeds ----------
+
+    /// Ersetzt die Feed-Liste. Artikel abbestellter Feeds bleiben bis zur
+    /// normalen Aufbewahrungsgrenze erhalten.
+    pub fn replace_feeds(&mut self, feeds: &[Feed]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        // Vorhandene Icons behalten, falls das Backend diesmal keines liefert.
+        let old_icons: std::collections::HashMap<String, String> = {
+            let mut stmt = tx.prepare("SELECT id, favicon FROM feeds WHERE favicon != ''")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        tx.execute("DELETE FROM feeds", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO feeds(id, title, folder, site_url, favicon) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for f in feeds {
+                let icon = if f.favicon.is_empty() {
+                    old_icons.get(&f.id).map(String::as_str).unwrap_or_default()
+                } else {
+                    &f.favicon
+                };
+                stmt.execute(params![f.id, f.title, f.folder, f.site_url, icon])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn feeds(&self) -> Result<Vec<Feed>> {
+        Ok(self.feeds_with_unread()?.into_iter().map(|(f, _)| f).collect())
+    }
+
+    /// Alle Artikel (jeder Status), die seit `since` erschienen sind –
+    /// für den Homeserver, der seinen Cache an Clients weitergibt.
+    pub fn stories_published_since(&self, since: i64) -> Result<Vec<Story>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {STORY_COLS} FROM stories s WHERE s.published >= ?1 ORDER BY s.published DESC"
+        ))?;
+        let rows = stmt.query_map([since], story_from_row)?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn feed_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM feeds")?;
+        let ids = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
+    /// Feeds mit Anzahl sichtbarer ungelesener Artikel, sortiert nach Ordner und Titel.
+    pub fn feeds_with_unread(&self) -> Result<Vec<(Feed, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.title, f.folder, f.site_url, f.favicon,
+                    (SELECT COUNT(*) FROM stories s
+                     WHERE s.feed_id = f.id AND s.read = 0 AND s.score >= 0
+                       AND (s.snoozed_until IS NULL OR s.snoozed_until <= ?1))
+             FROM feeds f
+             ORDER BY f.folder COLLATE NOCASE, f.title COLLATE NOCASE",
+        )?;
+        let rows = stmt
+            .query_map([now()], |r| {
+                Ok((
+                    Feed {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        folder: r.get(2)?,
+                        site_url: r.get(3)?,
+                        favicon: r.get(4)?,
+                    },
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    // ---------- Artikel ----------
+
+    pub fn local_state(&self, id: &str) -> Result<Option<LocalState>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT read, EXISTS(SELECT 1 FROM outbox o WHERE o.story_id = s.id)
+                 FROM stories s WHERE id = ?1",
+                [id],
+                |r| Ok(LocalState { read: r.get(0)?, pending: r.get(1)? }),
+            )
+            .optional()?)
+    }
+
+    /// Fügt einen neuen Artikel ein. `read` ist der lokal gewünschte Status.
+    pub fn insert_story(&self, s: &Story, read: bool) -> Result<()> {
+        let t = now();
+        self.conn.execute(
+            "INSERT INTO stories(id, feed_id, title, author, url, content, tags, published,
+                                 score, read, read_at, starred, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                s.id,
+                s.feed_id,
+                s.title,
+                s.author,
+                s.url,
+                s.content,
+                s.tags.join(", "),
+                s.published,
+                s.score,
+                read,
+                read.then_some(t),
+                s.starred,
+                t
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Aktualisiert Inhalt und Bewertung eines vorhandenen Artikels.
+    /// Lokaler Gelesen-Status und Aufschub bleiben unangetastet.
+    pub fn update_story_content(&self, s: &Story, update_starred: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE stories SET title = ?2, author = ?3, url = ?4, content = ?5, tags = ?6,
+                                published = ?7, score = ?8,
+                                starred = CASE WHEN ?10 THEN ?9 ELSE starred END
+             WHERE id = ?1",
+            params![
+                s.id,
+                s.title,
+                s.author,
+                s.url,
+                s.content,
+                s.tags.join(", "),
+                s.published,
+                s.score,
+                s.starred,
+                update_starred
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn story(&self, id: &str) -> Result<Option<Story>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {STORY_COLS} FROM stories s WHERE s.id = ?1"), [id], story_from_row)
+            .optional()?)
+    }
+
+    pub fn stories(&self, f: &StoryFilter) -> Result<Vec<Story>> {
+        let mut sql = format!("SELECT {STORY_COLS} FROM stories s");
+        let mut conds: Vec<String> = Vec::new();
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        let query = fts_query(&f.query);
+        if let Some(q) = &query {
+            sql.push_str(" JOIN stories_fts ON stories_fts.rowid = s.rowid");
+            args.push(Box::new(q.clone()));
+            conds.push(format!("stories_fts MATCH ?{}", args.len()));
+        }
+        if let Some(feed) = &f.feed_id {
+            args.push(Box::new(feed.clone()));
+            conds.push(format!("s.feed_id = ?{}", args.len()));
+        }
+        if let Some(folder) = &f.folder {
+            args.push(Box::new(folder.clone()));
+            conds.push(format!(
+                "s.feed_id IN (SELECT id FROM feeds WHERE folder = ?{})",
+                args.len()
+            ));
+        }
+        if f.unread_only {
+            args.push(Box::new(now()));
+            conds.push(format!(
+                "s.read = 0 AND (s.snoozed_until IS NULL OR s.snoozed_until <= ?{})",
+                args.len()
+            ));
+        }
+        if f.focus_only {
+            conds.push("s.score > 0".into());
+        } else if !f.show_hidden {
+            conds.push("s.score >= 0".into());
+        }
+        if f.starred_only {
+            conds.push("s.starred = 1".into());
+        }
+        if !conds.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conds.join(" AND "));
+        }
+        // Suche: Relevanz; sonst Fokus-Artikel zuerst, dann neueste.
+        if query.is_some() {
+            sql.push_str(" ORDER BY bm25(stories_fts), s.published DESC");
+        } else {
+            sql.push_str(" ORDER BY s.published DESC");
+        }
+        let limit = if f.limit == 0 { 500 } else { f.limit };
+        sql.push_str(&format!(" LIMIT {limit}"));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let rows = stmt.query_map(params.as_slice(), story_from_row)?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    // ---------- Nutzeraktionen (lokal + Outbox) ----------
+
+    pub fn set_read(&self, id: &str, read: bool) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE stories SET read = ?2, read_at = CASE WHEN ?2 THEN ?3 ELSE NULL END
+             WHERE id = ?1 AND read != ?2",
+            params![id, read, now()],
+        )?;
+        if changed > 0 {
+            self.enqueue(id, if read { Action::Read } else { Action::Unread })?;
+        }
+        Ok(())
+    }
+
+    pub fn set_starred(&self, id: &str, starred: bool) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE stories SET starred = ?2 WHERE id = ?1 AND starred != ?2",
+            params![id, starred],
+        )?;
+        if changed > 0 {
+            self.enqueue(id, if starred { Action::Star } else { Action::Unstar })?;
+        }
+        Ok(())
+    }
+
+    /// Schiebt einen Artikel auf: Er verschwindet bis `until` aus „Ungelesen“.
+    pub fn snooze(&self, id: &str, until: Option<i64>) -> Result<()> {
+        self.conn
+            .execute("UPDATE stories SET snoozed_until = ?2 WHERE id = ?1", params![id, until])?;
+        Ok(())
+    }
+
+    /// Markiert alle ungelesenen Artikel eines Feeds (oder aller Feeds),
+    /// die vor `before` erschienen sind, als gelesen.
+    pub fn mark_all_read(&mut self, feed_id: Option<&str>, before: i64) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM stories
+                 WHERE read = 0 AND published < ?1 AND (?2 IS NULL OR feed_id = ?2)",
+            )?;
+            stmt.query_map(params![before, feed_id], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        let t = now();
+        for id in &ids {
+            tx.execute("UPDATE stories SET read = 1, read_at = ?2 WHERE id = ?1", params![id, t])?;
+            tx.execute(
+                "INSERT INTO outbox(story_id, action, created_at) VALUES (?1, 'read', ?2)",
+                params![id, t],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
+    /// Vom Sync: Backend meldet „gelesen“ (z. B. auf dem Handy gelesen).
+    pub fn mark_read_from_remote(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE stories SET read = 1, read_at = ?2 WHERE id = ?1 AND read = 0",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
+    fn enqueue(&self, id: &str, action: Action) -> Result<()> {
+        // Gegenläufige, noch nicht gesendete Aktion verwerfen statt beide zu senden.
+        let opposite = match action {
+            Action::Read => Action::Unread,
+            Action::Unread => Action::Read,
+            Action::Star => Action::Unstar,
+            Action::Unstar => Action::Star,
+        };
+        let removed = self.conn.execute(
+            "DELETE FROM outbox WHERE story_id = ?1 AND action = ?2",
+            params![id, opposite.as_str()],
+        )?;
+        if removed == 0 {
+            self.conn.execute(
+                "INSERT INTO outbox(story_id, action, created_at) VALUES (?1, ?2, ?3)",
+                params![id, action.as_str(), now()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn outbox(&self) -> Result<Vec<(i64, String, Action)>> {
+        let mut stmt = self.conn.prepare("SELECT id, story_id, action FROM outbox ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+            .filter_map(|r| r.ok())
+            .filter_map(|(id, s, a)| Action::parse(&a).map(|a| (id, s, a)))
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn outbox_remove(&self, ids: &[i64]) -> Result<()> {
+        let mut stmt = self.conn.prepare("DELETE FROM outbox WHERE id = ?1")?;
+        for id in ids {
+            stmt.execute([id])?;
+        }
+        Ok(())
+    }
+
+    // ---------- Wartung ----------
+
+    /// Prüft Datenbank und Suchindex. Gibt eine lesbare Liste der Befunde zurück.
+    pub fn check(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare("PRAGMA integrity_check")?;
+        let rows: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        out.push(format!("Datenbank: {}", rows.join("; ")));
+        let fts = self
+            .conn
+            .execute("INSERT INTO stories_fts(stories_fts, rank) VALUES ('integrity-check', 1)", []);
+        out.push(match fts {
+            Ok(_) => "Suchindex: ok".into(),
+            Err(e) => format!("Suchindex: FEHLER ({e})"),
+        });
+        Ok(out)
+    }
+
+    /// Baut den Suchindex komplett neu aus den Artikeln auf.
+    pub fn rebuild_search_index(&self) -> Result<()> {
+        self.conn.execute("INSERT INTO stories_fts(stories_fts) VALUES ('rebuild')", [])?;
+        Ok(())
+    }
+
+    // ---------- Aufbewahrung ----------
+
+    /// Räumt alte Artikel nach den Aufbewahrungsregeln auf.
+    pub fn cleanup(&self, r: &Retention) -> Result<usize> {
+        let t = now();
+        let day = 86_400;
+        let n = self.conn.execute(
+            "DELETE FROM stories
+             WHERE NOT (?1 AND starred = 1)
+               AND id NOT IN (SELECT story_id FROM outbox)
+               AND ((read = 1 AND COALESCE(read_at, fetched_at) < ?2)
+                 OR (read = 0 AND published < ?3 AND fetched_at < ?3))",
+            params![r.keep_starred, t - r.read_days * day, t - r.unread_days * day],
+        )?;
+        Ok(n)
+    }
+}
+
+/// Ergänzt ältere Datenbanken um neue Spalten.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_favicon: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('feeds') WHERE name = 'favicon'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_favicon {
+        conn.execute_batch("ALTER TABLE feeds ADD COLUMN favicon TEXT NOT NULL DEFAULT ''")?;
+    }
+    Ok(())
+}
+
+const STORY_COLS: &str = "s.id, s.feed_id, s.title, s.author, s.url, s.content, s.tags, \
+                          s.published, s.score, s.read, s.starred, s.snoozed_until";
+
+fn story_from_row(r: &Row) -> rusqlite::Result<Story> {
+    let tags: String = r.get(6)?;
+    Ok(Story {
+        id: r.get(0)?,
+        feed_id: r.get(1)?,
+        title: r.get(2)?,
+        author: r.get(3)?,
+        url: r.get(4)?,
+        content: r.get(5)?,
+        tags: tags.split(", ").filter(|t| !t.is_empty()).map(String::from).collect(),
+        published: r.get(7)?,
+        score: r.get(8)?,
+        read: r.get(9)?,
+        starred: r.get(10)?,
+        snoozed_until: r.get(11)?,
+    })
+}
+
+/// Wandelt Nutzereingabe in eine sichere FTS5-Abfrage: jedes Wort als
+/// Präfixsuche, alle Wörter müssen vorkommen. Gibt `None` bei leerer Eingabe.
+fn fts_query(input: &str) -> Option<String> {
+    let terms: Vec<String> = input
+        .split_whitespace()
+        .map(|w| w.replace('"', ""))
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{w}\"*"))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn story(id: &str, title: &str, published: i64) -> Story {
+        Story {
+            id: id.into(),
+            feed_id: "1".into(),
+            title: title.into(),
+            author: "Ada".into(),
+            url: String::new(),
+            content: "<p>Ein Artikel über Rust und Async</p>".into(),
+            tags: vec!["rust".into()],
+            published,
+            score: 0,
+            read: false,
+            starred: false,
+            snoozed_until: None,
+        }
+    }
+
+    #[test]
+    fn search_finds_prefix_and_survives_quotes() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_story(&story("a", "Neues in Tokio", now()), false).unwrap();
+        db.insert_story(&story("b", "Kochrezepte", now()), false).unwrap();
+        let f = StoryFilter { query: "tok".into(), ..Default::default() };
+        let hits = db.stories(&f).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "a");
+        let f = StoryFilter { query: "\"broken".into(), ..Default::default() };
+        assert!(db.stories(&f).unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_toggle_cancels_outbox() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_story(&story("a", "x", now()), false).unwrap();
+        db.set_read("a", true).unwrap();
+        assert_eq!(db.outbox().unwrap().len(), 1);
+        db.set_read("a", false).unwrap();
+        assert!(db.outbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cleanup_keeps_recent_unread_and_starred() {
+        let db = Db::open_in_memory().unwrap();
+        let old = now() - 200 * 86_400;
+        db.insert_story(&story("fresh", "x", now()), false).unwrap();
+        db.insert_story(&story("old", "x", old), false).unwrap();
+        let mut starred = story("star", "x", old);
+        starred.starred = true;
+        db.insert_story(&starred, false).unwrap();
+        // fetched_at ist "jetzt" – alte Artikel, die gerade erst geholt wurden,
+        // bleiben also erst einmal. Zum Testen fetched_at zurückdatieren:
+        db.conn.execute("UPDATE stories SET fetched_at = ?1 WHERE id != 'fresh'", [old]).unwrap();
+        let removed = db.cleanup(&Retention::default()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(db.story("old").unwrap().is_none());
+        assert!(db.story("star").unwrap().is_some());
+    }
+}

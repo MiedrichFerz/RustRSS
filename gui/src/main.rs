@@ -1,0 +1,759 @@
+//! iced-Oberfläche: Feeds links, Artikelliste in der Mitte, Lese-Ansicht rechts.
+//! Komplett per Tastatur bedienbar (siehe `HELP`).
+
+use base64::Engine;
+use iced::keyboard::{self, key::Named, Key};
+use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
+use iced::widget::{button, column, container, image, row, scrollable, text, text_input, toggler, Space};
+use iced::{font, time, window, Element, Fill, Font, Length, Subscription, Task, Theme};
+use reader_core::text::decode_entities;
+use reader_core::{now, sync::sync, Config, Db, Feed, Story, StoryFilter};
+use std::collections::HashMap;
+use reader_newsblur::NewsBlur;
+use std::time::Duration;
+
+use reader_home::SESSION_KEY;
+
+/// Merkt sich die Stellung des Schalters „Gelesenes ausblenden“.
+const UNREAD_ONLY_KEY: &str = "gui_unread_only";
+const ROW_HEIGHT: f32 = 52.0;
+const SEARCH_ID: &str = "search";
+const LIST_ID: &str = "list";
+const READER_ID: &str = "reader";
+const NO_FOCUS: &str = "none";
+
+const HELP: &str = "j/k Artikel · J/K Feed · o öffnen · m gelesen · s merken · z aufschieben · \
+                    / suchen · u Gelesenes aus-/einblenden · h ausgeblendete · A alle gelesen · r sync";
+
+fn main() -> iced::Result {
+    iced::application(App::boot, App::update, App::view)
+        .title(App::title)
+        .subscription(App::subscription)
+        .theme(|_: &App| Theme::TokyoNightStorm)
+        .window(window::Settings {
+            size: iced::Size::new(1400.0, 860.0),
+            icon: window::icon::from_file_data(include_bytes!("../assets/icon.png"), None).ok(),
+            ..Default::default()
+        })
+        .run()
+}
+
+// ---------- Zustand ----------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Nav {
+    All,
+    Focus,
+    Starred,
+    Folder(String),
+    Feed(Feed, u32),
+}
+
+#[derive(Default)]
+struct LoginForm {
+    user: String,
+    pass: String,
+    busy: bool,
+}
+
+enum Screen {
+    Login(LoginForm),
+    Main,
+}
+
+struct App {
+    cfg: Config,
+    db: Db,
+    screen: Screen,
+    /// Alle Feeds mit Ungelesen-Zahl, auch die in der Seitenleiste ausgeblendeten.
+    feeds: Vec<(Feed, u32)>,
+    nav: Vec<Nav>,
+    nav_idx: usize,
+    stories: Vec<Story>,
+    sel: Option<usize>,
+    body: String,
+    query: String,
+    /// Gelesene Artikel und Blogs ohne neue Artikel ausblenden.
+    unread_only: bool,
+    show_hidden: bool,
+    list_offset: f32,
+    list_height: f32,
+    syncing: bool,
+    confirm_mark_all: bool,
+    status: String,
+    /// Dekodierte Feed-Icons, nach Feed-ID.
+    icons: HashMap<String, image::Handle>,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Key(keyboard::Event),
+    NavSelect(usize),
+    StorySelect(usize),
+    Query(String),
+    QuerySubmit,
+    ListScrolled(scrollable::Viewport),
+    OpenLink,
+    SetUnreadOnly(bool),
+    Sync,
+    Synced(Result<String, String>),
+    LoginUser(String),
+    LoginPass(String),
+    LoginSubmit,
+    LoggedIn(Result<String, String>),
+}
+
+impl App {
+    fn boot() -> (Self, Task<Message>) {
+        let cfg = Config::load().expect("Config nicht lesbar");
+        let db = Db::open(&cfg.database_path().expect("Kein Datenpfad")).expect("Datenbank nicht zu öffnen");
+        let logged_in = !reader_home::needs_login(&cfg, &db);
+        let unread_only = db.get_kv(UNREAD_ONLY_KEY).ok().flatten().as_deref() != Some("0");
+        let mut app = App {
+            cfg,
+            db,
+            screen: if logged_in {
+                Screen::Main
+            } else {
+                Screen::Login(LoginForm::default())
+            },
+            feeds: Vec::new(),
+            nav: Vec::new(),
+            nav_idx: 0,
+            stories: Vec::new(),
+            sel: None,
+            body: String::new(),
+            query: String::new(),
+            unread_only,
+            show_hidden: false,
+            list_offset: 0.0,
+            list_height: 600.0,
+            syncing: false,
+            confirm_mark_all: false,
+            status: HELP.into(),
+            icons: HashMap::new(),
+        };
+        app.reload_nav();
+        app.reload_stories();
+        let task = if logged_in { Task::done(Message::Sync) } else { Task::none() };
+        (app, task)
+    }
+
+    fn title(&self) -> String {
+        let unread: u32 = self.feeds.iter().map(|(_, c)| c).sum();
+        if unread > 0 { format!("RSS-Reader ({unread})") } else { "RSS-Reader".into() }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let keys = keyboard::listen().map(Message::Key);
+        let minutes = self.cfg.sync.interval_minutes;
+        if minutes > 0 && matches!(self.screen, Screen::Main) {
+            Subscription::batch([keys, time::every(Duration::from_secs(minutes * 60)).map(|_| Message::Sync)])
+        } else {
+            keys
+        }
+    }
+
+    // ---------- Daten laden ----------
+
+    /// Dekodiert neue Feed-Icons einmalig (Base64 → Bild-Handle).
+    fn load_icons(&mut self) {
+        for (f, _) in &self.feeds {
+            if !f.favicon.is_empty()
+                && !self.icons.contains_key(&f.id)
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(f.favicon.trim())
+            {
+                self.icons.insert(f.id.clone(), image::Handle::from_bytes(bytes));
+            }
+        }
+    }
+
+    fn reload_nav(&mut self) {
+        let current = self.nav.get(self.nav_idx).map(nav_key);
+        self.feeds = self.db.feeds_with_unread().unwrap_or_default();
+        self.nav = build_nav(&self.feeds, self.unread_only, current.as_deref());
+        self.load_icons();
+        self.nav_idx = current
+            .and_then(|k| self.nav.iter().position(|n| nav_key(n) == k))
+            .unwrap_or(0);
+    }
+
+    fn filter(&self) -> StoryFilter {
+        let searching = !self.query.trim().is_empty();
+        let mut f = StoryFilter {
+            unread_only: self.unread_only && !searching,
+            show_hidden: self.show_hidden,
+            query: self.query.clone(),
+            ..Default::default()
+        };
+        match self.nav.get(self.nav_idx) {
+            Some(Nav::Focus) => f.focus_only = true,
+            Some(Nav::Starred) => {
+                f.starred_only = true;
+                f.unread_only = false;
+            }
+            Some(Nav::Folder(name)) => f.folder = Some(name.clone()),
+            Some(Nav::Feed(feed, _)) => f.feed_id = Some(feed.id.clone()),
+            _ => {}
+        }
+        f
+    }
+
+    fn reload_stories(&mut self) {
+        let selected_id = self.sel.and_then(|i| self.stories.get(i)).map(|s| s.id.clone());
+        match self.db.stories(&self.filter()) {
+            Ok(list) => self.stories = list,
+            Err(e) => self.status = format!("Fehler beim Laden: {e}"),
+        }
+        self.sel = selected_id.and_then(|id| self.stories.iter().position(|s| s.id == id));
+        if self.sel.is_none() {
+            self.body.clear();
+        }
+    }
+
+    /// Wie `reload_stories`, aber der gerade offene Artikel bleibt offen, auch
+    /// wenn er inzwischen als gelesen gilt (z. B. beim automatischen Sync).
+    fn reload_keeping_open(&mut self) {
+        let open = self.selected().cloned();
+        let body = self.body.clone();
+        self.reload_stories();
+        if let (None, Some(s)) = (self.sel, open) {
+            let pos = self.stories.iter().position(|o| o.published < s.published).unwrap_or(self.stories.len());
+            self.stories.insert(pos, s);
+            self.sel = Some(pos);
+            self.body = body;
+        }
+    }
+
+    fn selected(&self) -> Option<&Story> {
+        self.sel.and_then(|i| self.stories.get(i))
+    }
+
+    // ---------- Aktionen ----------
+
+    fn select_story(&mut self, idx: usize) -> Task<Message> {
+        if idx >= self.stories.len() {
+            return Task::none();
+        }
+        self.sel = Some(idx);
+        let story = &mut self.stories[idx];
+        self.body = html2text::from_read(story.content.as_bytes(), 400).unwrap_or_else(|_| story.content.clone());
+        if !story.read {
+            story.read = true;
+            let _ = self.db.set_read(&story.id, true);
+            self.reload_nav();
+        }
+        // Lese-Ansicht nach oben, Auswahl in der Liste sichtbar halten.
+        let top = idx as f32 * ROW_HEIGHT;
+        let mut y = self.list_offset;
+        if top < y {
+            y = top;
+        } else if top + ROW_HEIGHT > y + self.list_height {
+            y = top + ROW_HEIGHT - self.list_height;
+        }
+        Task::batch([
+            operation::snap_to(READER_ID, RelativeOffset::START),
+            operation::scroll_to(LIST_ID, AbsoluteOffset { x: 0.0, y }),
+        ])
+    }
+
+    fn select_nav(&mut self, idx: usize) -> Task<Message> {
+        self.nav_idx = idx.min(self.nav.len().saturating_sub(1));
+        self.sel = None;
+        // Ein eben leer gelesener Blog verschwindet erst jetzt, beim Verlassen.
+        self.reload_nav();
+        self.reload_stories();
+        operation::snap_to(LIST_ID, RelativeOffset::START)
+    }
+
+    fn set_unread_only(&mut self, on: bool) -> Task<Message> {
+        self.unread_only = on;
+        let _ = self.db.set_kv(UNREAD_ONLY_KEY, if on { "1" } else { "0" });
+        self.status = if on { "Gelesenes ausgeblendet" } else { "Alle Artikel und Blogs" }.into();
+        self.select_nav(self.nav_idx)
+    }
+
+    fn start_sync(&mut self) -> Task<Message> {
+        if self.syncing || !matches!(self.screen, Screen::Main) {
+            return Task::none();
+        }
+        self.syncing = true;
+        self.status = "Synchronisiere …".into();
+        let cfg = self.cfg.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || run_sync(&cfg))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            },
+            Message::Synced,
+        )
+    }
+
+    fn toggle_read(&mut self) {
+        let Some(i) = self.sel else { return };
+        let s = &mut self.stories[i];
+        s.read = !s.read;
+        let _ = self.db.set_read(&s.id, s.read);
+        self.status = if s.read { "Als gelesen markiert" } else { "Als ungelesen markiert" }.into();
+        self.reload_nav();
+    }
+
+    fn toggle_star(&mut self) {
+        let Some(i) = self.sel else { return };
+        let s = &mut self.stories[i];
+        s.starred = !s.starred;
+        let _ = self.db.set_starred(&s.id, s.starred);
+        self.status = if s.starred { "Gemerkt" } else { "Nicht mehr gemerkt" }.into();
+    }
+
+    fn snooze(&mut self) {
+        let Some(i) = self.sel else { return };
+        let days = self.cfg.sync.snooze_days;
+        let s = &mut self.stories[i];
+        let until = now() + days * 86_400;
+        s.read = false;
+        s.snoozed_until = Some(until);
+        let _ = self.db.set_read(&s.id, false);
+        let _ = self.db.snooze(&s.id, Some(until));
+        self.status = format!("Aufgeschoben bis {}", fmt_date(until));
+        self.reload_nav();
+    }
+
+    fn mark_all_read(&mut self) {
+        if !self.confirm_mark_all {
+            self.confirm_mark_all = true;
+            self.status = "Nochmal A drücken, um alles in dieser Ansicht als gelesen zu markieren".into();
+            return;
+        }
+        self.confirm_mark_all = false;
+        let feed = match self.nav.get(self.nav_idx) {
+            Some(Nav::Feed(f, _)) => Some(f.id.clone()),
+            _ => None,
+        };
+        // Ordner/Fokus: nur die sichtbaren Artikel; Feed/Alle: alles bis jetzt.
+        let n = match self.nav.get(self.nav_idx) {
+            Some(Nav::Folder(_)) | Some(Nav::Focus) | Some(Nav::Starred) => {
+                let ids: Vec<String> = self.stories.iter().filter(|s| !s.read).map(|s| s.id.clone()).collect();
+                ids.iter().filter(|id| self.db.set_read(id, true).is_ok()).count()
+            }
+            _ => self.db.mark_all_read(feed.as_deref(), now() + 1).unwrap_or(0),
+        };
+        self.status = format!("{n} Artikel als gelesen markiert");
+        self.reload_nav();
+        self.reload_stories();
+    }
+
+    fn open_link(&mut self) {
+        if let Some(s) = self.selected()
+            && let Err(e) = open::that_detached(&s.url)
+        {
+            self.status = format!("Link lässt sich nicht öffnen: {e}");
+        }
+    }
+
+    fn on_key(&mut self, event: keyboard::Event) -> Task<Message> {
+        let keyboard::Event::KeyPressed { modified_key, modifiers, .. } = event else {
+            return Task::none();
+        };
+        if modifiers.control() || modifiers.alt() || !matches!(self.screen, Screen::Main) {
+            return Task::none();
+        }
+        let is_mark_all = matches!(&modified_key, Key::Character(c) if c.as_str() == "A");
+        if !is_mark_all {
+            self.confirm_mark_all = false;
+        }
+        let next = self.sel.map_or(0, |i| (i + 1).min(self.stories.len().saturating_sub(1)));
+        let prev = self.sel.map_or(0, |i| i.saturating_sub(1));
+        match modified_key.as_ref() {
+            Key::Character("j") | Key::Named(Named::ArrowDown) => return self.select_story(next),
+            Key::Character("k") | Key::Named(Named::ArrowUp) => return self.select_story(prev),
+            Key::Character("J") => return self.select_nav(self.nav_idx + 1),
+            Key::Character("K") => return self.select_nav(self.nav_idx.saturating_sub(1)),
+            Key::Character("o") | Key::Named(Named::Enter) => self.open_link(),
+            Key::Character("m") => self.toggle_read(),
+            Key::Character("s") => self.toggle_star(),
+            Key::Character("z") => self.snooze(),
+            Key::Character("A") => self.mark_all_read(),
+            Key::Character("r") => return self.start_sync(),
+            Key::Character("u") => return self.set_unread_only(!self.unread_only),
+            Key::Character("h") => {
+                self.show_hidden = !self.show_hidden;
+                self.status =
+                    if self.show_hidden { "Ausgeblendete werden angezeigt" } else { "Ausgeblendete versteckt" }.into();
+                self.reload_stories();
+            }
+            Key::Character("/") => {
+                return Task::batch([operation::focus(SEARCH_ID), operation::select_all(SEARCH_ID)]);
+            }
+            Key::Named(Named::Escape) if !self.query.is_empty() => {
+                self.query.clear();
+                self.reload_stories();
+            }
+            Key::Named(Named::Space) => {
+                // Lese-Ansicht ein Stück weiterblättern.
+                return operation::scroll_by(READER_ID, AbsoluteOffset { x: 0.0, y: 400.0 });
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    // ---------- Update ----------
+
+    fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Key(e) => return self.on_key(e),
+            Message::NavSelect(i) => return self.select_nav(i),
+            Message::StorySelect(i) => return self.select_story(i),
+            Message::Query(q) => {
+                self.query = q;
+                self.sel = None;
+                self.reload_stories();
+            }
+            Message::QuerySubmit => {
+                // Fokus aus dem Suchfeld nehmen, damit j/k wieder funktionieren.
+                let first = self.select_story(0);
+                return Task::batch([operation::focus(NO_FOCUS), first]);
+            }
+            Message::ListScrolled(v) => {
+                self.list_offset = v.absolute_offset().y;
+                self.list_height = v.bounds().height;
+            }
+            Message::OpenLink => self.open_link(),
+            Message::Sync => return self.start_sync(),
+            Message::Synced(res) => {
+                self.syncing = false;
+                match res {
+                    Ok(report) => self.status = format!("Sync fertig: {report}"),
+                    Err(e) if e.contains("Sitzung") => {
+                        let _ = self.db.delete_kv(SESSION_KEY);
+                        self.screen = Screen::Login(LoginForm::default());
+                        self.status = e;
+                    }
+                    Err(e) => self.status = format!("Sync fehlgeschlagen: {e}"),
+                }
+                self.reload_nav();
+                self.reload_keeping_open();
+            }
+            Message::SetUnreadOnly(on) => return self.set_unread_only(on),
+            Message::LoginUser(u) => {
+                if let Screen::Login(f) = &mut self.screen {
+                    f.user = u;
+                }
+            }
+            Message::LoginPass(p) => {
+                if let Screen::Login(f) = &mut self.screen {
+                    f.pass = p;
+                }
+            }
+            Message::LoginSubmit => {
+                if let Screen::Login(f) = &mut self.screen {
+                    if f.busy || f.user.is_empty() {
+                        return Task::none();
+                    }
+                    f.busy = true;
+                    self.status = "Melde an …".into();
+                    let (u, p) = (f.user.clone(), std::mem::take(&mut f.pass));
+                    return login_task(move || NewsBlur::login(&u, &p));
+                }
+            }
+            Message::LoggedIn(Ok(session)) => {
+                if let Err(e) = self.db.set_kv(SESSION_KEY, &session) {
+                    self.status = format!("Sitzung nicht speicherbar: {e}");
+                    return Task::none();
+                }
+                self.screen = Screen::Main;
+                return self.start_sync();
+            }
+            Message::LoggedIn(Err(e)) => {
+                if let Screen::Login(f) = &mut self.screen {
+                    f.busy = false;
+                }
+                self.status = e;
+            }
+        }
+        Task::none()
+    }
+
+    // ---------- Ansicht ----------
+
+    fn view(&self) -> Element<'_, Message> {
+        match &self.screen {
+            Screen::Login(form) => self.view_login(form),
+            Screen::Main => self.view_main(),
+        }
+    }
+
+    fn view_login<'a>(&'a self, f: &'a LoginForm) -> Element<'a, Message> {
+        let idle = !f.busy;
+        let password = column![
+            text_input("Benutzername", &f.user).on_input(Message::LoginUser).on_submit(Message::LoginSubmit),
+            text_input("Passwort", &f.pass)
+                .secure(true)
+                .on_input(Message::LoginPass)
+                .on_submit(Message::LoginSubmit),
+            button("Anmelden").on_press_maybe(idle.then_some(Message::LoginSubmit)),
+        ]
+        .spacing(8);
+
+        let form = column![
+            text("Bei NewsBlur anmelden").size(24),
+            password,
+            text("Gespeichert wird nur die Sitzung, nie das Passwort. Per Google registriert? Dann in den \
+                  NewsBlur-Einstellungen ein Passwort setzen. Alternativ einen Homeserver in der \
+                  config.toml eintragen (siehe README).")
+            .size(12),
+            text(&self.status).size(13),
+        ]
+        .spacing(22)
+        .max_width(460);
+        container(scrollable(container(form).center_x(Fill).padding(20))).center(Fill).into()
+    }
+
+    fn view_main(&self) -> Element<'_, Message> {
+        let top = row![
+            text_input("Suchen (/) …", &self.query)
+                .id(SEARCH_ID)
+                .on_input(Message::Query)
+                .on_submit(Message::QuerySubmit)
+                .width(Length::FillPortion(3)),
+            toggler(self.unread_only)
+                .label("Gelesenes ausblenden (u)")
+                .text_size(13)
+                .size(18)
+                .on_toggle(Message::SetUnreadOnly),
+            text(if self.show_hidden { "inkl. ausgeblendete" } else { "" }).size(13),
+            button(if self.syncing { "Sync …" } else { "Sync (r)" })
+                .on_press_maybe((!self.syncing).then_some(Message::Sync))
+                .style(button::secondary),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
+
+        let body = row![
+            container(self.view_nav()).width(260),
+            container(self.view_list()).width(440),
+            container(self.view_reader()).width(Fill),
+        ]
+        .spacing(1)
+        .height(Fill);
+
+        let footer = text(&self.status).size(12);
+
+        column![top, body, footer].spacing(8).padding(10).into()
+    }
+
+    fn view_nav(&self) -> Element<'_, Message> {
+        let items = self.nav.iter().enumerate().map(|(i, n)| {
+            let (label, count, indent, bold) = match n {
+                Nav::All => ("Alle Artikel".to_string(), None, 0.0, true),
+                Nav::Focus => ("Fokus".to_string(), None, 0.0, true),
+                Nav::Starred => ("Gemerkt".to_string(), None, 0.0, true),
+                Nav::Folder(f) => (f.clone(), None, 0.0, true),
+                Nav::Feed(f, c) => (f.title.clone(), Some(*c), if f.folder.is_empty() { 0.0 } else { 14.0 }, false),
+            };
+            let label = text(label).size(14).wrapping(text::Wrapping::None).font(if bold { BOLD } else { Font::DEFAULT });
+            // Titel wird abgeschnitten, der Zähler bleibt immer sichtbar.
+            let label = container(label).width(Fill).clip(true);
+            let count = text(count.filter(|c| *c > 0).map(|c| c.to_string()).unwrap_or_default()).size(12);
+            let icon: Element<'_, Message> = match n {
+                Nav::Feed(f, _) => self.icon(&f.id),
+                _ => Space::new().width(0).into(),
+            };
+            button(
+                row![Space::new().width(indent), icon, label, count]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+            )
+            .width(Fill)
+            .padding([4, 8])
+            .style(if i == self.nav_idx { button::primary } else { button::text })
+            .on_press(Message::NavSelect(i))
+            .into()
+        });
+        // Rechter Rand, damit der Scrollbalken nichts verdeckt.
+        scrollable(column(items).spacing(1).padding(iced::padding::right(12))).height(Fill).into()
+    }
+
+    /// Icon eines Feeds (16 × 16) oder ein gleich großer Platzhalter.
+    fn icon(&self, feed_id: &str) -> Element<'_, Message> {
+        match self.icons.get(feed_id) {
+            Some(h) => image(h.clone()).width(16).height(16).into(),
+            None => Space::new().width(16).height(16).into(),
+        }
+    }
+
+    fn view_list(&self) -> Element<'_, Message> {
+        if self.stories.is_empty() {
+            let msg = if self.query.is_empty() { "Keine Artikel in dieser Ansicht" } else { "Keine Treffer" };
+            return container(text(msg).size(14)).center(Fill).into();
+        }
+        let items = self.stories.iter().enumerate().map(|(i, s)| {
+            let marker = match (s.starred, s.score) {
+                (true, _) => "★ ",
+                (_, 1) => "▲ ",
+                (_, -1) => "▼ ",
+                _ => "",
+            };
+            let title = text(format!("{marker}{}", decode_entities(&s.title)))
+                .size(14)
+                .wrapping(text::Wrapping::None)
+                .font(if s.read { Font::DEFAULT } else { BOLD });
+            let meta = text(format!("{} · {}", fmt_date(s.published), self.feed_title(&s.feed_id)))
+                .size(11)
+                .wrapping(text::Wrapping::None);
+            let content = row![self.icon(&s.feed_id), column![title, meta].spacing(2).width(Fill).clip(true)]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+            button(content)
+                .width(Fill)
+                .height(ROW_HEIGHT)
+                .padding([6, 8])
+                .style(if Some(i) == self.sel { button::primary } else { button::text })
+                .on_press(Message::StorySelect(i))
+                .into()
+        });
+        scrollable(column(items).padding(iced::padding::right(12)))
+            .id(LIST_ID)
+            .on_scroll(Message::ListScrolled)
+            .height(Fill)
+            .into()
+    }
+
+    fn view_reader(&self) -> Element<'_, Message> {
+        let Some(s) = self.selected() else {
+            return container(text("Artikel mit j/k auswählen").size(14)).center(Fill).into();
+        };
+        let mut meta = vec![fmt_date(s.published), self.feed_title(&s.feed_id)];
+        if !s.author.is_empty() {
+            meta.push(s.author.clone());
+        }
+        if !s.tags.is_empty() {
+            meta.push(s.tags.join(", "));
+        }
+        let content = column![
+            text(decode_entities(&s.title)).size(24).font(BOLD),
+            text(meta.join(" · ")).size(12),
+            button(text("Im Browser öffnen (o)").size(12)).style(button::secondary).on_press(Message::OpenLink),
+            text(&self.body).size(15),
+        ]
+        .spacing(10)
+        .padding([10, 24])
+        .max_width(820);
+        scrollable(content).id(READER_ID).height(Fill).width(Fill).into()
+    }
+
+    fn feed_title(&self, id: &str) -> String {
+        self.feeds
+            .iter()
+            .find(|(f, _)| f.id == id)
+            .map(|(f, _)| f.title.clone())
+            .unwrap_or_default()
+    }
+}
+
+const BOLD: Font = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
+
+/// Baut die Seitenleiste. Mit `hide_empty` fehlen Blogs ohne neue Artikel (und
+/// Ordner, die dadurch leer wären), außer dem gerade geöffneten Eintrag.
+fn build_nav(feeds: &[(Feed, u32)], hide_empty: bool, current: Option<&str>) -> Vec<Nav> {
+    let mut nav = vec![Nav::All, Nav::Focus, Nav::Starred];
+    let mut last_folder = "";
+    for (feed, unread) in feeds {
+        let entry = Nav::Feed(feed.clone(), *unread);
+        let folder = Nav::Folder(feed.folder.clone());
+        let show = !hide_empty || *unread > 0 || current == Some(nav_key(&entry).as_str());
+        let show_folder = show || current == Some(nav_key(&folder).as_str());
+        if show_folder && !feed.folder.is_empty() && last_folder != feed.folder {
+            nav.push(folder);
+            last_folder = &feed.folder;
+        }
+        if show {
+            nav.push(entry);
+        }
+    }
+    nav
+}
+
+fn nav_key(n: &Nav) -> String {
+    match n {
+        Nav::All => "all".into(),
+        Nav::Focus => "focus".into(),
+        Nav::Starred => "starred".into(),
+        Nav::Folder(f) => format!("folder:{f}"),
+        Nav::Feed(f, _) => format!("feed:{}", f.id),
+    }
+}
+
+/// Führt eine blockierende Anmeldung im Hintergrund aus.
+fn login_task(f: impl FnOnce() -> anyhow::Result<String> + Send + 'static) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || f().map_err(|e| format!("{e:#}")))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        },
+        Message::LoggedIn,
+    )
+}
+
+/// Läuft im Hintergrund-Thread mit eigener DB-Verbindung.
+fn run_sync(cfg: &Config) -> Result<String, String> {
+    let inner = || -> anyhow::Result<String> {
+        let mut db = Db::open(&cfg.database_path()?)?;
+        // Homeserver, wenn eingerichtet und erreichbar – sonst direkt NewsBlur.
+        let mut src = reader_home::connect(cfg, &db)?;
+        Ok(sync(&mut db, src.as_mut(), cfg)?.to_string())
+    };
+    inner().map_err(|e| format!("{e:#}"))
+}
+
+/// Unix-Zeit → "TT.MM.JJJJ" (UTC, ohne zusätzliche Abhängigkeit).
+fn fmt_date(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    // Algorithmus von Howard Hinnant (civil_from_days)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{d:02}.{m:02}.{y}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(id: &str, folder: &str, unread: u32) -> (Feed, u32) {
+        let f = Feed {
+            id: id.into(),
+            title: id.into(),
+            folder: folder.into(),
+            site_url: String::new(),
+            favicon: String::new(),
+        };
+        (f, unread)
+    }
+
+    #[test]
+    fn nav_hides_blogs_without_new_articles() {
+        let feeds = [feed("a", "", 0), feed("b", "", 2), feed("c", "Leer", 0), feed("d", "Tech", 0), feed("e", "Tech", 1)];
+        let keys = |hide, cur| build_nav(&feeds, hide, cur).iter().skip(3).map(nav_key).collect::<Vec<_>>();
+        assert_eq!(keys(true, None), ["feed:b", "folder:Tech", "feed:e"]);
+        assert_eq!(keys(false, None).len(), 7);
+        // Der offene Eintrag bleibt stehen, auch wenn er leer gelesen ist.
+        assert_eq!(keys(true, Some("feed:a"))[0], "feed:a");
+        assert!(keys(true, Some("folder:Leer")).contains(&"folder:Leer".to_string()));
+    }
+
+    #[test]
+    fn date_format() {
+        assert_eq!(super::fmt_date(1_700_000_000), "14.11.2023");
+        assert_eq!(super::fmt_date(0), "01.01.1970");
+    }
+}

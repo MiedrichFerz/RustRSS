@@ -1,0 +1,11 @@
+[package]
+name = "reader-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+directories = "6.0.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"

@@ -1,0 +1,6 @@
+target/
+*.tar.gz
+*.sqlite*
+config.toml
+.env
+.DS_Store

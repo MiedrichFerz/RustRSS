@@ -1,0 +1,160 @@
+//! `reader serve`: Sync mit NewsBlur im Hintergrund plus kleine HTTP-API.
+//!
+//! API (alle Aufrufe mit `Authorization: Bearer <token>`):
+//!   GET  /api/health
+//!   GET  /api/feeds
+//!   GET  /api/stories?since=<unix>
+//!   POST /api/actions   [{"id": "...", "action": "read|unread|star|unstar"}]
+//!
+//! Aktionen der Clients landen in der Outbox des Servers und gehen beim
+//! nächsten Sync an NewsBlur – ein Sync wird dafür sofort angestoßen.
+
+use anyhow::{anyhow, Context, Result};
+use reader_core::{sync::sync, Config, Db};
+use reader_newsblur::NewsBlur;
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::sync::mpsc;
+use std::time::Duration;
+use tiny_http::{Header, Method, Request, Response, Server};
+
+use crate::SESSION_KEY;
+
+const TOKEN_KEY: &str = "server_token";
+const MAX_BODY: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionItem {
+    pub id: String,
+    pub action: String,
+}
+
+pub struct ServeOptions {
+    pub listen: String,
+    pub every_minutes: u64,
+}
+
+/// Gibt den Zugangsschlüssel zurück und legt ihn beim ersten Mal an.
+pub fn token(db: &Db) -> Result<String> {
+    if let Some(t) = db.get_kv(TOKEN_KEY)? {
+        return Ok(t);
+    }
+    let mut buf = [0u8; 24];
+    getrandom::fill(&mut buf).map_err(|e| anyhow!("Zufallszahlen nicht verfügbar: {e}"))?;
+    let t: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    db.set_kv(TOKEN_KEY, &t)?;
+    Ok(t)
+}
+
+pub fn serve(cfg: &Config, opts: &ServeOptions) -> Result<()> {
+    let db = Db::open(&cfg.database_path()?)?;
+    let token = token(&db)?;
+    let server = Server::http(&opts.listen).map_err(|e| anyhow!("Kann {} nicht öffnen: {e}", opts.listen))?;
+
+    println!("Homeserver lauscht auf http://{}", opts.listen);
+    println!("Für die Desktop-Config:\n\n[homeserver]\nurl = \"http://<IP-dieses-Servers>:{}\"\ntoken = \"{token}\"\n",
+        opts.listen.rsplit(':').next().unwrap_or("7070"));
+
+    // Sync-Thread: läuft alle `every_minutes` oder sofort, wenn angestoßen.
+    let (kick, kicked) = mpsc::channel::<()>();
+    let sync_cfg = cfg.clone();
+    let every = Duration::from_secs(opts.every_minutes.max(1) * 60);
+    std::thread::spawn(move || loop {
+        if let Err(e) = sync_once(&sync_cfg) {
+            eprintln!("Sync fehlgeschlagen: {e:#}");
+        }
+        // Warten; mehrere Anstöße kurz hintereinander zu einem zusammenfassen.
+        if kicked.recv_timeout(every).is_ok() {
+            std::thread::sleep(Duration::from_secs(5));
+            while kicked.try_recv().is_ok() {}
+        }
+    });
+
+    for req in server.incoming_requests() {
+        let res = handle(&db, &token, req, &kick);
+        if let Err(e) = res {
+            eprintln!("Anfrage fehlgeschlagen: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+fn sync_once(cfg: &Config) -> Result<()> {
+    let mut db = Db::open(&cfg.database_path()?)?;
+    let session = db.get_kv(SESSION_KEY)?.context("Nicht bei NewsBlur angemeldet – zuerst `reader login`")?;
+    let mut src = NewsBlur::with_session(session)?;
+    let report = sync(&mut db, &mut src, cfg)?;
+    println!("Sync fertig: {report}");
+    Ok(())
+}
+
+fn json_response(status: u16, body: String) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_string(body)
+        .with_status_code(status)
+        .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap())
+}
+
+fn authorized(req: &Request, token: &str) -> bool {
+    let expected = format!("Bearer {token}");
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .map(|h| constant_time_eq(h.value.as_str().as_bytes(), expected.as_bytes()))
+        .unwrap_or(false)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn handle(db: &Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -> Result<()> {
+    if !authorized(&req, token) {
+        return Ok(req.respond(json_response(401, r#"{"error":"unauthorized"}"#.into()))?);
+    }
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+
+    let result: Result<(u16, String)> = match (req.method(), path) {
+        (Method::Get, "/api/health") => Ok((200, r#"{"ok":true}"#.into())),
+        (Method::Get, "/api/feeds") => db.feeds().and_then(|f| Ok((200, serde_json::to_string(&f)?))),
+        (Method::Get, "/api/stories") => {
+            let since = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("since="))
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            db.stories_published_since(since).and_then(|s| Ok((200, serde_json::to_string(&s)?)))
+        }
+        (Method::Post, "/api/actions") => {
+            let mut body = String::new();
+            req.as_reader().take(MAX_BODY).read_to_string(&mut body)?;
+            match serde_json::from_str::<Vec<ActionItem>>(&body) {
+                Ok(items) => apply_actions(db, &items).map(|n| {
+                    let _ = kick.send(());
+                    (200, format!(r#"{{"applied":{n}}}"#))
+                }),
+                Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }).to_string())),
+            }
+        }
+        _ => Ok((404, r#"{"error":"not found"}"#.into())),
+    };
+
+    let (status, body) = result.unwrap_or_else(|e| (500, serde_json::json!({ "error": format!("{e:#}") }).to_string()));
+    req.respond(json_response(status, body))?;
+    Ok(())
+}
+
+fn apply_actions(db: &Db, items: &[ActionItem]) -> Result<usize> {
+    let mut n = 0;
+    for it in items {
+        match it.action.as_str() {
+            "read" => db.set_read(&it.id, true)?,
+            "unread" => db.set_read(&it.id, false)?,
+            "star" => db.set_starred(&it.id, true)?,
+            "unstar" => db.set_starred(&it.id, false)?,
+            _ => continue,
+        }
+        n += 1;
+    }
+    Ok(n)
+}

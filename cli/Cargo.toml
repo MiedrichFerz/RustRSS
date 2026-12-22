@@ -1,0 +1,11 @@
+[package]
+name = "reader"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+reader-core = { version = "0.1.0", path = "../core" }
+reader-home = { version = "0.1.0", path = "../home" }
+reader-newsblur = { version = "0.1.0", path = "../newsblur" }
+rpassword = "7.5.5"
