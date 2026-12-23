@@ -1,7 +1,7 @@
 //! Gebündelte Themen in der Artikelliste. Zugeklappt steht nur der erste Artikel in der Liste,
 //! aufgeklappt folgen ihm die anderen.
 
-use reader_core::digest::{self, Bundle};
+use reader_core::digest::{Bundle, Bundled};
 use reader_core::Story;
 use std::collections::{HashMap, HashSet};
 
@@ -15,10 +15,9 @@ pub struct Bundles {
 }
 
 impl Bundles {
-    /// Bündelt eine neu geladene Liste. Aufgeklapptes bleibt offen, ebenso das Bündel von `keep`.
-    pub fn arrange(&mut self, list: Vec<Story>, similar: &HashMap<String, Vec<String>>, keep: Option<&str>) -> Vec<Story> {
+    /// Übernimmt eine frisch gebündelte Liste. Aufgeklapptes bleibt offen, ebenso das Bündel von `keep`.
+    pub fn arrange(&mut self, (mut list, heads): Bundled, keep: Option<&str>) -> Vec<Story> {
         let was_open = std::mem::take(&mut self.open);
-        let (mut list, heads) = digest::bundle(list, similar);
         self.head_of = heads
             .iter()
             .flat_map(|(head, b)| b.members.iter().map(|m| (m.id.clone(), head.clone())))
@@ -78,6 +77,11 @@ impl Bundles {
         Some((&bundle.topic, self.head_of.values().filter(|h| *h == head).count()))
     }
 
+    /// IDs der Blogs, die über das Thema berichten.
+    pub fn feeds(&self, head: &str) -> &[String] {
+        self.heads.get(head).map_or(&[], |b| &b.feeds)
+    }
+
     /// Artikel, die gerade zugeklappt und damit nicht in der Liste sind.
     pub fn hidden(&mut self) -> impl Iterator<Item = &mut Story> {
         self.heads.values_mut().flat_map(|b| &mut b.members)
@@ -87,6 +91,7 @@ impl Bundles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reader_core::digest::bundle;
 
     fn story(id: &str) -> Story {
         Story {
@@ -112,19 +117,19 @@ mod tests {
     #[test]
     fn folds_and_unfolds() {
         let similar = HashMap::from([("a".to_string(), vec!["c".to_string(), "d".to_string()])]);
-        let all = || ["a", "b", "c", "d"].map(story).to_vec();
+        let all = || bundle(["a", "b", "c", "d"].map(story).to_vec(), &similar);
         let mut b = Bundles::default();
-        let mut list = b.arrange(all(), &similar, None);
+        let mut list = b.arrange(all(), None);
         assert_eq!((ids(&list).as_str(), b.info("a").unwrap().1, b.hidden().count()), ("ab", 2, 2));
         assert!(b.toggle("a", &mut list) && b.is_open("a"));
         assert_eq!((ids(&list).as_str(), b.info("a").unwrap().1, b.hidden().count()), ("acdb", 2, 0));
         assert!(!b.toggle("b", &mut list));
         // Nach dem Neuladen bleibt es offen, Zuklappen geht auch von einem weiteren Artikel aus.
-        list = b.arrange(all(), &similar, None);
+        list = b.arrange(all(), None);
         assert_eq!(ids(&list), "acdb");
         assert!(b.toggle("d", &mut list));
         assert_eq!(ids(&list), "ab");
         // Der ausgewählte Artikel darf nicht verschwinden.
-        assert_eq!(ids(&b.arrange(all(), &similar, Some("d"))), "acdb");
+        assert_eq!(ids(&b.arrange(all(), Some("d"))), "acdb");
     }
 }

@@ -34,9 +34,9 @@ Alles außer der KI läuft auf einem LXC mit 1 Kern und 512 MB. Nur das Bauen de
 - [x] Keine Ketten: Alle Artikel müssen dem ersten direkt ähneln
 
 ### 2. Tagesüberblick
-- [ ] Neuer Eintrag „Überblick“ in der Seitenleiste, für heute, gestern oder seit dem letzten Öffnen
-- [ ] Sortiert danach, wie viele Blogs berichten
-- [ ] Je Thema Überschrift, Anriss und Quellen, ohne KI
+- [x] Neuer Eintrag „Überblick“ in der Seitenleiste, für heute, gestern oder seit dem letzten Öffnen
+- [x] Sortiert danach, wie viele Blogs berichten
+- [x] Je Thema Überschrift, Anriss und Quellen, ohne KI
 
 ### 3. Homeserver in Betrieb nehmen
 - [ ] Schritte aus der README, danach laufen Sync und Aufbereitung im Hintergrund

@@ -4,6 +4,7 @@
 mod article_view;
 mod bundles;
 mod mute;
+mod overview;
 mod pictures;
 mod preview;
 mod settings;
@@ -22,10 +23,11 @@ use iced::{event, font, time, window, Element, Event, Fill, Font, Subscription, 
 use pictures::{Picture, Pictures};
 use preview::{Loaded, Preview, State, PREVIEW_ID};
 use reader_core::article::{self, Block};
-use reader_core::digest::{short_name, teaser};
+use reader_core::digest::{self, short_name, teaser};
 use reader_core::text::decode_entities;
 use reader_core::{now, sync::sync, Config, Db, Feed, Sort, Story, StoryFilter, DEFAULT_LIMIT};
 use bundles::Bundles;
+use overview::Period;
 use std::collections::HashMap;
 use reader_newsblur::NewsBlur;
 use std::time::Duration;
@@ -39,6 +41,10 @@ const FONT_SIZE_KEY: &str = "gui_font_size";
 const FONT_SIZES: std::ops::RangeInclusive<u32> = 12..=28;
 const SCALE_KEY: &str = "gui_scale";
 const ROW_HEIGHT: f32 = 58.0;
+/// Im Überblick stehen zusätzlich die Quellen in der Zeile.
+const OVERVIEW_ROW_HEIGHT: f32 = 78.0;
+/// So viele Artikel eines Zeitraums durchsucht der Überblick nach Themen.
+const OVERVIEW_LIMIT: u32 = 5000;
 const SEARCH_ID: &str = "search";
 const LIST_ID: &str = "list";
 const READER_ID: &str = "reader";
@@ -66,7 +72,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["+", "-"], "Schrift größer / kleiner"),
     (if cfg!(target_os = "macos") { &["Cmd +", "Cmd -"] } else { &["Strg +", "Strg -"] }, "Oberfläche größer / kleiner"),
     (&["b"], "Bilder ein- / ausschalten"),
-    (&["t"], "Sortierung wechseln"),
+    (&["t"], "Sortierung wechseln, im Überblick den Zeitraum"),
     (&["A", "A"], "alles in der Ansicht als gelesen markieren"),
     (&["u"], "Gelesenes aus- / einblenden"),
     (&["h"], "ausgeblendete Artikel zeigen / verstecken"),
@@ -107,6 +113,7 @@ fn main() -> iced::Result {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Nav {
+    Overview,
     All,
     Focus,
     Starred,
@@ -183,6 +190,10 @@ struct App {
     by_relevance: bool,
     show_share: bool,
     font_size: u32,
+    /// Zeitraum des Überblicks.
+    period: Period,
+    /// Ab wann „seit zuletzt“ zählt.
+    last_visit: i64,
     /// Skalierung der ganzen Oberfläche in Prozent, zusätzlich zu der des Systems.
     scale: u32,
 }
@@ -211,6 +222,7 @@ enum Message {
     OpenSimilar(usize),
     MarkSimilarRead,
     SetSort(Sort),
+    SetPeriod(Period),
     ToggleRead,
     ToggleStar,
     Snooze,
@@ -242,6 +254,7 @@ impl App {
         let sort = db.get_kv(SORT_KEY).ok().flatten().map_or(Sort::Newest, |s| sort_from_key(&s));
         let font_size = db.get_kv(FONT_SIZE_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(16);
         let scale = db.get_kv(SCALE_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(settings::SCALE_DEFAULT);
+        let (period, last_visit) = (Period::load(&db), overview::start_visit(&db, now()));
         let mut app = App {
             cfg,
             db,
@@ -288,6 +301,8 @@ impl App {
             show_share: false,
             font_size: font_size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end()),
             scale: settings::clamp_scale(scale),
+            period,
+            last_visit,
         };
         app.reload_nav();
         app.reload_stories();
@@ -353,6 +368,14 @@ impl App {
         !self.query.trim().is_empty()
     }
 
+    fn in_overview(&self) -> bool {
+        self.nav.get(self.nav_idx) == Some(&Nav::Overview) && !self.searching()
+    }
+
+    fn row_height(&self) -> f32 {
+        if self.in_overview() { OVERVIEW_ROW_HEIGHT } else { ROW_HEIGHT }
+    }
+
     fn active_sort(&self) -> Sort {
         if self.searching() && self.by_relevance { Sort::Relevance } else { self.sort }
     }
@@ -368,6 +391,15 @@ impl App {
             ..Default::default()
         };
         match self.nav.get(self.nav_idx) {
+            Some(Nav::Overview) if !searching => {
+                // Auch Gelesenes laden, sonst stimmt die Zahl der Blogs je Thema nicht.
+                f.unread_only = false;
+                f.sort = Sort::Newest;
+                f.limit = OVERVIEW_LIMIT;
+                // Ohne Zeitraum lieber nichts zeigen als alles.
+                let (since, until) = self.period.range(&self.db, self.last_visit).unwrap_or((i64::MAX, None));
+                (f.since, f.until) = (Some(since), until);
+            }
             Some(Nav::Focus) => f.focus_only = true,
             Some(Nav::Starred) => {
                 f.starred_only = true;
@@ -399,6 +431,14 @@ impl App {
                 self.teasers.insert(s.id.clone(), teaser(&s.title, &s.content));
             }
         }
+        if self.in_overview() {
+            let (unread_only, now) = (self.is_on(Toggle::UnreadOnly), now());
+            let open = |s: &Story| !s.read && s.snoozed_until.is_none_or(|t| t <= now);
+            let similar = self.db.similar_ids().unwrap_or_default();
+            let topics = digest::overview(list, &similar, |s| !unread_only || open(s) || selected == Some(s.id.as_str()));
+            self.stories = self.bundles.arrange(topics, selected);
+            return;
+        }
         // Beim Suchen und bei „Nach Blog“ zählt die Reihenfolge, nicht das Thema.
         let bundle = self.is_on(Toggle::Bundle) && !self.searching() && self.sort != Sort::Feed;
         if !bundle || self.nav.get(self.nav_idx) == Some(&Nav::Starred) {
@@ -407,7 +447,7 @@ impl App {
             return;
         }
         let similar = self.db.similar_ids().unwrap_or_default();
-        self.stories = self.bundles.arrange(list, &similar, selected);
+        self.stories = self.bundles.arrange(digest::bundle(list, &similar), selected);
     }
 
     /// Klappt das Bündel des gewählten oder angeklickten Artikels auf oder zu.
@@ -457,6 +497,7 @@ impl App {
             let title = |id: &str| self.feed_title(id).to_lowercase();
             let member = |o: &Story| self.bundles.is_member(&o.id);
             let pos = match self.active_sort() {
+                _ if self.in_overview() => old_pos,
                 Sort::Relevance => old_pos,
                 Sort::Newest => self.stories.iter().position(|o| !member(o) && o.published < s.published),
                 Sort::Oldest => self.stories.iter().position(|o| !member(o) && o.published > s.published),
@@ -485,12 +526,13 @@ impl App {
         }
         self.show_story(idx);
         // Lese-Ansicht nach oben, Auswahl in der Liste sichtbar halten.
-        let top = idx as f32 * ROW_HEIGHT;
+        let height = self.row_height();
+        let top = idx as f32 * height;
         let mut y = self.list_offset;
         if top < y {
             y = top;
-        } else if top + ROW_HEIGHT > y + self.list_height {
-            y = top + ROW_HEIGHT - self.list_height;
+        } else if top + height > y + self.list_height {
+            y = top + height - self.list_height;
         }
         let pictures = self.load_pictures();
         Task::batch([
@@ -575,6 +617,12 @@ impl App {
         }
         self.reload_keeping_open();
         operation::snap_to(LIST_ID, RelativeOffset::START)
+    }
+
+    fn set_period(&mut self, period: Period) -> Task<Message> {
+        self.period = period;
+        period.save(&self.db);
+        self.select_nav(self.nav_idx)
     }
 
     fn set_scale(&mut self, percent: u32) {
@@ -667,9 +715,9 @@ impl App {
             Some(Nav::Feed(f, _)) => Some(f.id.clone()),
             _ => None,
         };
-        // Ordner/Fokus: nur die sichtbaren Artikel; Feed/Alle: alles bis jetzt.
+        // Überblick/Ordner/Fokus: nur die sichtbaren Artikel; Feed/Alle: alles bis jetzt.
         let n = match self.nav.get(self.nav_idx) {
-            Some(Nav::Folder(_)) | Some(Nav::Focus) | Some(Nav::Starred) => {
+            Some(Nav::Overview | Nav::Folder(_) | Nav::Focus | Nav::Starred) => {
                 let ids: Vec<String> = {
                     let hidden = self.bundles.hidden().map(|s| &*s);
                     self.stories.iter().chain(hidden).filter(|s| !s.read).map(|s| s.id.clone()).collect()
@@ -761,6 +809,7 @@ impl App {
             Key::Character(",") => self.dialog = Some(Dialog::Settings),
             Key::Character("+") => self.change_font_size(1),
             Key::Character("-") => self.change_font_size(-1),
+            Key::Character("t") if self.in_overview() => return self.set_period(self.period.next()),
             Key::Character("t") => return self.set_sort(next_sort(self.active_sort())),
             Key::Character("A") => self.mark_all_read(),
             Key::Character("r") => return self.start_sync(),
@@ -1063,6 +1112,7 @@ impl App {
             Message::OpenSimilar(i) => return self.open_similar(i),
             Message::MarkSimilarRead => self.mark_similar_read(),
             Message::SetSort(s) => return self.set_sort(s),
+            Message::SetPeriod(p) => return self.set_period(p),
             Message::ToggleRead => self.toggle_read(),
             Message::ToggleStar => self.toggle_star(),
             Message::Snooze => self.snooze(),
@@ -1260,6 +1310,7 @@ impl App {
                 self.feeds.iter().filter(|(f, _)| folder.is_none_or(|n| *n == f.folder)).map(|(_, c)| c).sum::<u32>()
             };
             let (label, count, indent, bold) = match n {
+                Nav::Overview => ("Überblick", 0, 0.0, true),
                 Nav::All => ("Alle Artikel", sum(None), 0.0, true),
                 Nav::Focus => ("Fokus", 0, 0.0, true),
                 Nav::Starred => ("Gemerkt", 0, 0.0, true),
@@ -1304,6 +1355,7 @@ impl App {
                 let more = if self.stories.len() >= DEFAULT_LIMIT as usize { "+" } else { "" };
                 format!("{}{more} Treffer", self.stories.len())
             }
+            Some(Nav::Overview) => "Überblick".into(),
             Some(Nav::Focus) => "Fokus".into(),
             Some(Nav::Starred) => "Gemerkt".into(),
             Some(Nav::Folder(f)) => f.clone(),
@@ -1315,6 +1367,10 @@ impl App {
         if self.stories.is_empty() {
             let msg = if !self.query.is_empty() {
                 "Keine Treffer"
+            } else if self.in_overview() && self.is_on(Toggle::UnreadOnly) {
+                "Keine ungelesenen Themen in diesem Zeitraum"
+            } else if self.in_overview() {
+                "Kein Thema, über das mehrere Blogs berichten"
             } else if self.is_on(Toggle::UnreadOnly) {
                 "Alles gelesen"
             } else {
@@ -1413,9 +1469,16 @@ impl App {
         }
         digest = digest.push(small(self.teasers.get(&s.id).cloned().unwrap_or_default()));
 
+        let mut lines = column![title, digest].spacing(4).width(Fill).clip(true);
+        let feeds = self.bundles.feeds(&s.id);
+        if self.in_overview() && !feeds.is_empty() {
+            let names: Vec<String> = feeds.iter().map(|f| short_name(&self.feed_title(f))).collect();
+            lines = lines.push(small(format!("{} Blogs: {}", feeds.len(), names.join(", "))));
+        }
+
         let dot = container(Space::new().width(8).height(8)).style(style::dot(!s.read));
         let blog = text(short_name(&self.feed_title(&s.feed_id))).size(10).color(style::DIM).wrapping(text::Wrapping::None);
-        let blog = column![self.icon(&s.feed_id), blog].spacing(5).width(66).align_x(iced::Alignment::Center).clip(true);
+        let blog = column![self.icon(&s.feed_id), blog].spacing(5).width(74).align_x(iced::Alignment::Center).clip(true);
 
         let mut side = column![text(fmt_age(now - s.published, s.published)).size(11).color(style::DIM)]
             .spacing(4)
@@ -1435,24 +1498,29 @@ impl App {
             side = side.push(badge(format!("≈ {n}")));
         }
         let indent = if self.bundles.is_member(&s.id) { 18.0 } else { 0.0 };
-        let content = row![dot, blog, column![title, digest].spacing(4).width(Fill).clip(true), side]
+        let content = row![dot, blog, lines, side]
             .spacing(8)
             .align_y(iced::Alignment::Center);
         button(content)
             .width(Fill)
-            .height(ROW_HEIGHT)
+            .height(self.row_height())
             .padding(iced::Padding { top: 6.0, right: 8.0, bottom: 6.0, left: 6.0 + indent })
             .style(style::list_row(Some(i) == self.sel))
             .on_press(Message::StorySelect(i))
             .into()
     }
 
-    /// Titel der Ansicht, Sortierung und Gelesen-Schalter in einer Zeile.
+    /// Titel der Ansicht, Sortierung (im Überblick der Zeitraum) und Gelesen-Schalter in einer Zeile.
     fn view_list_head(&self, title: String) -> Element<'_, Message> {
         let title = text(title).size(15).font(BOLD).wrapping(text::Wrapping::None);
         let active = self.active_sort();
         let sorts = SORTS.iter().filter(|(s, _)| *s != Sort::Relevance || self.searching());
-        let sorts = row(sorts.map(|(s, label)| tool(label, *s == active, Some(Message::SetSort(*s))))).spacing(4);
+        let sorts = if self.in_overview() {
+            row(Period::ALL.map(|p| tool(p.label(), p == self.period, Some(Message::SetPeriod(p)))))
+        } else {
+            row(sorts.map(|(s, label)| tool(label, *s == active, Some(Message::SetSort(*s)))))
+        };
+        let sorts = sorts.spacing(4);
 
         let selected = self.selected();
         // Der Haken macht gelesen, der Punkt wieder ungelesen – wie der Punkt in der Liste.
@@ -1558,7 +1626,7 @@ fn shortcut_list() -> Element<'static, Message> {
 /// Baut die Seitenleiste. Mit `hide_empty` fehlen Blogs ohne neue Artikel (und
 /// Ordner, die dadurch leer wären), außer dem gerade geöffneten Eintrag.
 fn build_nav(feeds: &[(Feed, u32)], hide_empty: bool, current: Option<&str>) -> Vec<Nav> {
-    let mut nav = vec![Nav::Focus, Nav::Starred, Nav::All];
+    let mut nav = vec![Nav::Overview, Nav::Focus, Nav::Starred, Nav::All];
     let mut last_folder = "";
     for (feed, unread) in feeds {
         let entry = Nav::Feed(feed.clone(), *unread);
@@ -1605,6 +1673,7 @@ fn sort_from_key(key: &str) -> Sort {
 
 fn nav_key(n: &Nav) -> String {
     match n {
+        Nav::Overview => "overview".into(),
         Nav::All => "all".into(),
         Nav::Focus => "focus".into(),
         Nav::Starred => "starred".into(),
@@ -1679,7 +1748,7 @@ mod tests {
     #[test]
     fn nav_hides_blogs_without_new_articles() {
         let feeds = [feed("a", "", 0), feed("b", "", 2), feed("c", "Leer", 0), feed("d", "Tech", 0), feed("e", "Tech", 1)];
-        let keys = |hide, cur| build_nav(&feeds, hide, cur).iter().skip(3).map(nav_key).collect::<Vec<_>>();
+        let keys = |hide, cur| build_nav(&feeds, hide, cur).iter().skip(4).map(nav_key).collect::<Vec<_>>();
         assert_eq!(keys(true, None), ["feed:b", "folder:Tech", "feed:e"]);
         assert_eq!(keys(false, None).len(), 7);
         // Der offene Eintrag bleibt stehen, auch wenn er leer gelesen ist.

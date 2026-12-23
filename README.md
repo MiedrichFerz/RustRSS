@@ -6,6 +6,7 @@ Schneller RSS-Reader für Windows und Mac, geschrieben in Rust mit [iced](https:
 - komplett per Tastatur bedienbar, Volltextsuche über alle Artikel
 - Artikel mit Formatierung und Bildern, auf Leertaste als bereinigter Volltext
 - fasst aktualisierte Artikel zusammen und zeigt ähnliche Artikel anderer Blogs
+- Tagesüberblick: worüber mehrere Blogs berichten
 - merken, aufschieben, teilen, sortieren, Gelesenes ausblenden
 - ungelesene Artikel bleiben 90 Tage lokal erhalten, auch ohne Internet lesbar
 - optionaler Homeserver, der rund um die Uhr sammelt
@@ -146,7 +147,7 @@ den Port ins Internet freizugeben.
 | `Strg` / `Cmd` mit `+`, `-`, `0` | ganze Oberfläche größer / kleiner / 100 % (auch in den Einstellungen, gilt je Gerät) |
 | `b` | Bilder ein-/ausschalten (ausgeschaltet wird nichts von fremden Servern geladen) |
 | `e` | ähnliche Artikel anderer Blogs auf-/zuklappen |
-| `t` | Sortierung wechseln: neueste, älteste, nach Blog |
+| `t` | Sortierung wechseln: neueste, älteste, nach Blog; im Überblick den Zeitraum |
 | `/` | Suche, Enter springt zum ersten Treffer, Esc oder das × im Feld leert die Suche |
 | `u` | gelesene Artikel und Blogs ohne neue Artikel aus-/einblenden (auch als Schieberegler unten links) |
 | `h` | negativ trainierte und stummgeschaltete Artikel ein-/ausblenden |
@@ -183,6 +184,18 @@ Nach jedem Sync vergleicht die App alle Artikel im Cache. Das läuft komplett lo
   und „+2“ für die weiteren. Beim Suchen, in „Gemerkt“ und bei der Sortierung „Nach Blog“ wird nicht gebündelt.
 
 Alles drei lässt sich in den Einstellungen abschalten. Die Schwelle steht als `SIMILAR` in `core/src/related.rs`.
+
+## Überblick
+
+Der Eintrag „Überblick“ ganz oben in der Seitenleiste zeigt die Themen, über die mindestens zwei Blogs berichten, die mit
+den meisten Blogs zuerst. Je Thema stehen dort Überschrift, Anriss und Quellen. `g` klappt die einzelnen Berichte auf,
+`M` markiert das ganze Thema als gelesen.
+
+- Zeitraum: heute, gestern (nach Ortszeit) oder „Seit zuletzt“, also seit dem vorigen Programmstart. Wer die App
+  innerhalb einer Stunde neu startet, bleibt beim bisherigen Zeitpunkt.
+- Mit „Gelesenes ausblenden“ verschwindet ein Thema erst, wenn alle Berichte dazu gelesen sind. Ist die Überschrift
+  grau, ist nur dieser eine Bericht gelesen.
+- Der Überblick bündelt immer, auch wenn „Themen bündeln“ in den Einstellungen aus ist.
 
 ## Stummschalten
 
@@ -233,7 +246,7 @@ snooze_days = 3
 - [ ] Vorschau im Alltag beobachten: Reste von Werbung oder fehlenden Text als Regel ergänzen
 
 ### Verbessern
-- [ ] Tagesüberblick und Lesen am Handy, siehe [PLAN.md](PLAN.md)
+- [ ] Lesen am Handy, siehe [PLAN.md](PLAN.md)
 - [ ] Tastenbelegung überarbeiten, eventuell einstellbar machen
 - [ ] Training (Like/Dislike für Autor, Tag, Titel) aus der App an NewsBlur senden
 - [ ] Bilder dauerhaft zwischenspeichern, bisher nur für die laufende Sitzung

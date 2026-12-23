@@ -126,6 +126,10 @@ pub struct StoryFilter {
     /// Suchbegriffe (Volltext). Leer = keine Suche.
     pub query: String,
     pub sort: Sort,
+    /// Erschienen ab diesem Zeitpunkt …
+    pub since: Option<i64>,
+    /// … und vor diesem (Unix-Sekunden).
+    pub until: Option<i64>,
     pub limit: u32,
 }
 
@@ -361,6 +365,15 @@ impl Db {
             .optional()?)
     }
 
+    /// Beginn des Tages vor `days_ago` Tagen in Ortszeit. SQLite kennt Zeitzone und Zeitumstellung.
+    pub fn day_start(&self, days_ago: u32) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT CAST(strftime('%s', 'now', 'localtime', 'start of day', ?1, 'utc') AS INTEGER)",
+            [format!("-{days_ago} days")],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn stories(&self, f: &StoryFilter) -> Result<Vec<Story>> {
         let mut sql = format!("SELECT {STORY_COLS} FROM stories s");
         let mut conds: Vec<String> = Vec::new();
@@ -382,6 +395,14 @@ impl Db {
                 "s.feed_id IN (SELECT id FROM feeds WHERE folder = ?{})",
                 args.len()
             ));
+        }
+        if let Some(since) = f.since {
+            args.push(Box::new(since));
+            conds.push(format!("s.published >= ?{}", args.len()));
+        }
+        if let Some(until) = f.until {
+            args.push(Box::new(until));
+            conds.push(format!("s.published < ?{}", args.len()));
         }
         if f.unread_only {
             args.push(Box::new(now()));
@@ -896,6 +917,19 @@ mod tests {
         db.update_story_content(&Story { content: "Neufassung".into(), ..s }, false).unwrap();
         assert_eq!(db.full_text("1").unwrap(), None);
         assert_eq!((hits("lithiumschwefel"), hits("neufassung")), (0, 1));
+    }
+
+    #[test]
+    fn filters_by_time() {
+        let mut db = Db::open_in_memory().unwrap();
+        for (id, at) in [("a", 100), ("b", 200), ("c", 300)] {
+            db.insert_story(&story(id, id, at), false).unwrap();
+        }
+        let ids = |since, until| {
+            let f = StoryFilter { since, until, ..Default::default() };
+            db.stories(&f).unwrap().into_iter().map(|s| s.id).collect::<String>()
+        };
+        assert_eq!((ids(Some(200), None), ids(Some(100), Some(300))), ("cb".into(), "ba".into()));
     }
 
     #[test]

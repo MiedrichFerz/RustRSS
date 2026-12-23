@@ -71,12 +71,16 @@ pub struct Bundle {
     pub topic: String,
     /// Die weiteren Artikel, ohne den ersten.
     pub members: Vec<Story>,
+    /// IDs der Blogs, die berichten, jeder einmal.
+    pub feeds: Vec<String>,
 }
+
+/// Erste Artikel in der Reihenfolge der Liste und die Bündel je ID des ersten Artikels.
+pub type Bundled = (Vec<Story>, HashMap<String, Bundle>);
 
 /// Fasst Artikel zum selben Thema zusammen. Der erste in der Liste steht für das Bündel, die
 /// anderen müssen ihm direkt ähneln – so entstehen keine Ketten über mehrere Themen.
-/// Gibt die verbleibende Liste und die Bündel je ID des ersten Artikels zurück.
-pub fn bundle(stories: Vec<Story>, similar: &HashMap<String, Vec<String>>) -> (Vec<Story>, HashMap<String, Bundle>) {
+pub fn bundle(stories: Vec<Story>, similar: &HashMap<String, Vec<String>>) -> Bundled {
     let index: HashMap<String, usize> = stories.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
     let mut rest: Vec<Option<Story>> = stories.into_iter().map(Some).collect();
     let mut heads = Vec::new();
@@ -88,10 +92,46 @@ pub fn bundle(stories: Vec<Story>, similar: &HashMap<String, Vec<String>>) -> (V
         found.sort_unstable();
         let members: Vec<Story> = found.into_iter().filter_map(|j| rest[j].take()).collect();
         if !members.is_empty() {
-            bundles.insert(head.id.clone(), Bundle { topic: topic(&head, &members), members });
+            let mut feeds: Vec<String> = Vec::new();
+            for s in std::iter::once(&head).chain(&members) {
+                if !feeds.contains(&s.feed_id) {
+                    feeds.push(s.feed_id.clone());
+                }
+            }
+            bundles.insert(head.id.clone(), Bundle { topic: topic(&head, &members), members, feeds });
         }
         heads.push(head);
     }
+    (heads, bundles)
+}
+
+/// Überblick: nur Themen, über die mehrere Blogs berichten, die mit den meisten Blogs zuerst.
+/// Ein Thema fällt weg, wenn `keep` für keinen seiner Artikel gilt.
+pub fn overview(stories: Vec<Story>, similar: &HashMap<String, Vec<String>>, keep: impl Fn(&Story) -> bool) -> Bundled {
+    // Für ein Thema steht der Artikel, der den meisten anderen Blogs ähnelt, bei Gleichstand der neueste.
+    let feed_of: HashMap<&str, &str> = stories.iter().map(|s| (s.id.as_str(), s.feed_id.as_str())).collect();
+    let blogs = |s: &Story| {
+        let others = similar.get(&s.id).into_iter().flatten();
+        others.filter_map(|id| feed_of.get(id.as_str())).collect::<HashSet<_>>().len()
+    };
+    let mut order: Vec<(usize, i64, usize)> =
+        stories.iter().enumerate().map(|(i, s)| (blogs(s), s.published, i)).collect();
+    order.sort_by_key(|&(blogs, published, i)| (std::cmp::Reverse((blogs, published)), i));
+    let mut stories: Vec<Option<Story>> = stories.into_iter().map(Some).collect();
+    let stories = order.into_iter().filter_map(|(_, _, i)| stories[i].take()).collect();
+
+    let (mut heads, mut bundles) = bundle(stories, similar);
+    heads.retain(|h| {
+        bundles.get(&h.id).is_some_and(|b| b.feeds.len() > 1 && std::iter::once(h).chain(&b.members).any(&keep))
+    });
+    let shown: HashSet<&str> = heads.iter().map(|h| h.id.as_str()).collect();
+    bundles.retain(|id, _| shown.contains(id.as_str()));
+    bundles.values_mut().for_each(|b| b.members.sort_by_key(|s| std::cmp::Reverse(s.published)));
+    heads.sort_by_key(|h| {
+        let b = &bundles[&h.id];
+        let latest = b.members.iter().map(|s| s.published).chain([h.published]).max();
+        std::cmp::Reverse((b.feeds.len(), latest))
+    });
     (heads, bundles)
 }
 
@@ -178,5 +218,24 @@ mod tests {
         assert_eq!(bundles.len(), 1);
         assert_eq!(bundles["a"].members[0].id, "b");
         assert_eq!(bundles["a"].topic, "Telekom · KI-Gigafabrik");
+        assert_eq!(bundles["a"].feeds, ["a", "b"]);
+    }
+
+    #[test]
+    fn overview_ranks_topics_by_blogs() {
+        let at = |id: &str, published, read| Story { published, read, ..story(id, id) };
+        // „m“ verbindet drei Blogs, ist aber nicht der neueste. „p“ und „q“ sind neuer, aber nur zu zweit.
+        let list = || {
+            vec![at("p", 90, true), at("q", 80, true), at("n", 70, false), at("m", 60, true), at("o", 50, true), at("x", 99, false)]
+        };
+        let pairs = [("m", vec!["n", "o"]), ("n", vec!["m"]), ("o", vec!["m"]), ("p", vec!["q"]), ("q", vec!["p"])];
+        let pairs = pairs.into_iter().map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect())).collect();
+        let ids = |list: &[Story]| list.iter().map(|s| s.id.as_str()).collect::<String>();
+        let (heads, bundles) = overview(list(), &pairs, |_| true);
+        assert_eq!((ids(&heads).as_str(), bundles.len()), ("mp", 2));
+        assert_eq!((ids(&bundles["m"].members).as_str(), bundles["m"].feeds.len()), ("no", 3));
+        // Ganz gelesene Themen fallen weg, halb gelesene nicht.
+        let (heads, bundles) = overview(list(), &pairs, |s| !s.read);
+        assert_eq!((ids(&heads).as_str(), bundles.len()), ("m", 1));
     }
 }
