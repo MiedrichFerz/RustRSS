@@ -7,14 +7,15 @@
 //!   GET  /api/changes?after=<nr> gelesen/gemerkt seit dem Lesezeichen, ohne `after` alles
 //!   GET  /api/unread?since=<unix> Kennungen aller ungelesenen Artikel
 //!   POST /api/stories   ["id", ...] liefert genau diese Artikel
-//!   POST /api/mutes     Stummschalt-Regeln eines Geräts einarbeiten, liefert den gemeinsamen Stand
+//!   POST /api/rules     Regeln eines Geräts einarbeiten, liefert den gemeinsamen Stand
+//!   POST /api/mutes     dasselbe für ältere Geräte, die nur Stummschalten kennen
 //!   POST /api/actions   [{"id": "...", "action": "read|unread|star|unstar"}]
 //!
 //! Aktionen der Clients landen in der Outbox des Servers und gehen beim
 //! nächsten Sync an NewsBlur – ein Sync wird dafür sofort angestoßen.
 
 use anyhow::{anyhow, Context, Result};
-use reader_core::{mute::MuteSync, sync::sync, Config, Db};
+use reader_core::{rules::{Effect, RuleSync}, sync::sync, Config, Db};
 use reader_newsblur::NewsBlur;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -25,7 +26,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::SESSION_KEY;
 
 const TOKEN_KEY: &str = "server_token";
-/// Zufällige Kennung dieser Datenbank, siehe `SharedMutes`.
+/// Zufällige Kennung dieser Datenbank, siehe `SharedRules`.
 const STORE_KEY: &str = "server_store";
 const MAX_BODY: u64 = 1024 * 1024;
 
@@ -152,13 +153,19 @@ fn handle(db: &mut Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -
                 Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }).to_string())),
             }
         }
-        (Method::Post, "/api/mutes") => {
+        (Method::Post, "/api/rules" | "/api/mutes") => {
             let mut body = String::new();
             req.as_reader().take(MAX_BODY).read_to_string(&mut body)?;
-            match serde_json::from_str::<MuteSync>(&body) {
+            match serde_json::from_str::<RuleSync>(&body) {
                 Ok(device) => random_once(db, STORE_KEY)
-                    .and_then(|store| db.merge_mutes(&store, &device))
-                    .and_then(|shared| Ok((200, serde_json::to_string(&shared)?))),
+                    .and_then(|store| db.merge_rules(&store, &device))
+                    .and_then(|mut shared| {
+                        // Ältere Geräte hielten jede Regel für eine zum Stummschalten.
+                        if path == "/api/mutes" {
+                            shared.rules.retain(|r| r.effect == Effect::Mute);
+                        }
+                        Ok((200, serde_json::to_string(&shared)?))
+                    }),
                 Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }).to_string())),
             }
         }

@@ -13,6 +13,9 @@ pub const DIM: Color = Color::from_rgb8(0xa8, 0x9c, 0x93);
 pub const ACCENT: Color = Color::from_rgb8(0xf5, 0x8a, 0x4b);
 pub const RUST: Color = Color::from_rgb8(0xd9, 0x53, 0x2c);
 
+/// Artikel, die eine Regel hervorhebt.
+pub const GOLD: Color = Color::from_rgb8(0xf2, 0xc1, 0x4e);
+
 pub fn theme() -> Theme {
     Theme::custom(
         "Rost",
@@ -21,7 +24,7 @@ pub fn theme() -> Theme {
             text: TEXT,
             primary: ACCENT,
             success: Color::from_rgb8(0x7a, 0xff, 0xb0),
-            warning: Color::from_rgb8(0xf2, 0xc1, 0x4e),
+            warning: GOLD,
             danger: Color::from_rgb8(0xe5, 0x48, 0x4d),
         },
     )

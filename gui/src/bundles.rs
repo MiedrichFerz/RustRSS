@@ -82,6 +82,11 @@ impl Bundles {
         Some((&bundle.topic, self.head_of.values().filter(|h| *h == head).count()))
     }
 
+    /// Weitere Artikel, die zugeklappt unter diesem stehen.
+    pub fn folded(&self, head: &str) -> &[Story] {
+        self.heads.get(head).map_or(&[], |b| &b.members)
+    }
+
     /// IDs der Blogs, die über das Thema berichten.
     pub fn feeds(&self, head: &str) -> &[String] {
         self.heads.get(head).map_or(&[], |b| &b.feeds)

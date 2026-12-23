@@ -1,5 +1,5 @@
 use crate::model::{Feed, Story};
-use crate::mute::{MuteSync, SharedMutes};
+use crate::rules::{RuleSync, SharedRules};
 use anyhow::Result;
 use std::collections::HashSet;
 
@@ -56,8 +56,13 @@ pub trait FeedSource {
         Ok(StateChanges::default())
     }
 
-    /// Gleicht die Stummschalt-Regeln ab. `None`, wenn das Backend keine kennt.
-    fn sync_mutes(&mut self, _local: &MuteSync) -> Result<Option<SharedMutes>> {
+    /// `true`, wenn das Backend die Regeln selbst anwendet und Artikel schon gemerkt liefert.
+    fn stars_by_rules(&self) -> bool {
+        false
+    }
+
+    /// Gleicht die Regeln für Wörter ab. `None`, wenn das Backend keine kennt.
+    fn sync_rules(&mut self, _local: &RuleSync) -> Result<Option<SharedRules>> {
         Ok(None)
     }
 

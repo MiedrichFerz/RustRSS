@@ -1,6 +1,35 @@
-//! Stummschalten: Regeln, die Artikel nach Wörtern in Titel und Schlagwörtern ausblenden.
+//! Regeln: Artikel nach Wörtern in Titel und Schlagwörtern ausblenden, hervorheben oder merken.
 
 use crate::text::decode_entities;
+
+/// Was mit passenden Artikeln geschieht.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    /// Aus den Listen ausblenden. Ältere Versionen kannten nur das.
+    #[default]
+    Mute,
+    /// In der Liste farbig hervorheben.
+    Highlight,
+    /// Neue Artikel automatisch merken.
+    Star,
+}
+
+impl Effect {
+    pub const ALL: [Effect; 3] = [Effect::Mute, Effect::Highlight, Effect::Star];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effect::Mute => "mute",
+            Effect::Highlight => "highlight",
+            Effect::Star => "star",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.as_str() == s)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rule {
@@ -8,40 +37,45 @@ pub struct Rule {
     pub text: String,
     /// `None` = gilt für alle Blogs.
     pub feed_id: Option<String>,
+    pub effect: Effect,
 }
 
 /// Eine Regel ohne die Nummer, die nur in der jeweiligen Datenbank gilt.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Mute {
+pub struct WordRule {
     pub text: String,
     pub feed_id: Option<String>,
+    #[serde(default)]
+    pub effect: Effect,
 }
 
-impl Mute {
-    pub fn same(&self, other: &Mute) -> bool {
-        self.text.eq_ignore_ascii_case(&other.text) && self.feed_id == other.feed_id
+impl WordRule {
+    pub fn same(&self, other: &WordRule) -> bool {
+        self.effect == other.effect
+            && self.feed_id == other.feed_id
+            && self.text.eq_ignore_ascii_case(&other.text)
     }
 
-    pub fn is_in(&self, list: &[Mute]) -> bool {
+    pub fn is_in(&self, list: &[WordRule]) -> bool {
         list.iter().any(|m| m.same(self))
     }
 }
 
 /// Gemeinsamer Stand der Regeln auf dem Homeserver.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct SharedMutes {
+pub struct SharedRules {
     /// Kennung der Server-Datenbank. Nach einer Neueinrichtung ist sie anders, und ein
     /// leerer Server heißt dann nicht „alles gelöscht“.
     pub store: String,
-    pub rules: Vec<Mute>,
+    pub rules: Vec<WordRule>,
 }
 
 /// Was ein Gerät zum Abgleich schickt.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct MuteSync {
+pub struct RuleSync {
     /// Stand nach dem letzten Abgleich. Der Vergleich mit `rules` zeigt, was neu und was gelöscht ist.
-    pub base: SharedMutes,
-    pub rules: Vec<Mute>,
+    pub base: SharedRules,
+    pub rules: Vec<WordRule>,
 }
 
 /// Vorbereitete Regel, damit der Vergleich mit vielen Artikeln schnell ist.

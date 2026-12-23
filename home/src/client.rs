@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use reader_core::config::HomeServer;
-use reader_core::mute::{MuteSync, SharedMutes};
+use reader_core::rules::{RuleSync, SharedRules};
 use reader_core::{Feed, FeedSource, StateChanges, Story};
 use reqwest::blocking::{Client, RequestBuilder};
 use std::collections::HashSet;
@@ -56,6 +56,10 @@ impl FeedSource for HomeClient {
         false
     }
 
+    fn stars_by_rules(&self) -> bool {
+        true
+    }
+
     fn fetch_feeds(&mut self) -> Result<Vec<Feed>> {
         Ok(self.req(self.http.get(format!("{}/api/feeds", self.base)))?.json()?)
     }
@@ -95,8 +99,8 @@ impl FeedSource for HomeClient {
         Ok(resp.error_for_status()?.json()?)
     }
 
-    fn sync_mutes(&mut self, local: &MuteSync) -> Result<Option<SharedMutes>> {
-        let rb = self.http.post(format!("{}/api/mutes", self.base)).json(local);
+    fn sync_rules(&mut self, local: &RuleSync) -> Result<Option<SharedRules>> {
+        let rb = self.http.post(format!("{}/api/rules", self.base)).json(local);
         let resp = rb.bearer_auth(&self.token).send()?;
         // Ein älterer Homeserver kennt den Abgleich noch nicht.
         if resp.status() == reqwest::StatusCode::NOT_FOUND {

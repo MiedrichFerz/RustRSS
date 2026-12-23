@@ -1,13 +1,13 @@
-//! Fenster zum Stummschalten: Regel anlegen, Treffer vorab sehen, Regeln entfernen.
+//! Fenster für Regeln: Wörter ausblenden, hervorheben oder merken, Treffer vorab sehen, Regeln entfernen.
 
 use crate::{hint, slim, style, tool, App, Message, BOLD};
 use iced::widget::{button, column, container, row, scrollable, text, text_input, tooltip};
 use iced::{Alignment, Element, Fill};
-use reader_core::mute::{self, Rule};
+use reader_core::rules::{self, Effect, Rule};
 use reader_core::text::decode_entities;
 use reader_core::{Db, Story};
 
-pub const INPUT_ID: &str = "mute";
+pub const INPUT_ID: &str = "rule";
 /// So viele Titel zeigt die Vorschau der Treffer.
 const EXAMPLES: usize = 3;
 
@@ -17,6 +17,7 @@ pub enum Event {
     /// Ein angetippter Vorschlag.
     Pick(String),
     OnlyFeed(bool),
+    Effect(Effect),
     Add,
     Remove(i64),
 }
@@ -27,6 +28,7 @@ pub struct Form {
     /// Blog des offenen Artikels, auf ihn lässt sich die Regel beschränken.
     feed_id: Option<String>,
     only_feed: bool,
+    effect: Effect,
     suggestions: Vec<String>,
     hits: Vec<String>,
     rules: Vec<(Rule, usize)>,
@@ -36,8 +38,8 @@ impl Form {
     pub fn open(db: &Db, story: Option<&Story>) -> Self {
         Self {
             feed_id: story.map(|s| s.feed_id.clone()),
-            suggestions: story.map(|s| mute::suggestions(&s.title, &s.tags)).unwrap_or_default(),
-            rules: db.mutes().unwrap_or_default(),
+            suggestions: story.map(|s| rules::suggestions(&s.title, &s.tags)).unwrap_or_default(),
+            rules: db.rules().unwrap_or_default(),
             ..Self::default()
         }
     }
@@ -57,21 +59,25 @@ impl Form {
                 self.only_feed = on;
                 false
             }
+            Event::Effect(effect) => {
+                self.effect = effect;
+                false
+            }
             Event::Add => {
-                let added = db.add_mute(&self.text, self.scope())?;
+                let added = db.add_rule(&self.text, self.scope(), self.effect)?;
                 if added {
                     self.text.clear();
                 }
                 added
             }
             Event::Remove(id) => {
-                db.remove_mute(id)?;
+                db.remove_rule(id)?;
                 true
             }
         };
-        self.hits = db.mute_matches(&self.text, self.scope())?;
+        self.hits = db.rule_matches(&self.text, self.scope())?;
         if changed {
-            self.rules = db.mutes()?;
+            self.rules = db.rules()?;
         }
         Ok(changed)
     }
@@ -80,29 +86,31 @@ impl Form {
     pub fn hides(&self, s: &Story) -> bool {
         let tags = s.tags.join(" ");
         !s.starred
-            && self.rules.iter().any(|(r, _)| {
-                mute::Matcher::new(&r.text, r.feed_id.as_deref()).is_some_and(|m| m.matches(&s.feed_id, &s.title, &tags))
+            && self.rules.iter().filter(|(r, _)| r.effect == Effect::Mute).any(|(r, _)| {
+                rules::Matcher::new(&r.text, r.feed_id.as_deref()).is_some_and(|m| m.matches(&s.feed_id, &s.title, &tags))
             })
     }
 }
 
 pub fn view<'a>(app: &'a App, form: &'a Form) -> Element<'a, Message> {
-    let event = |e| Message::Mute(e);
+    let event = |e| Message::Rules(e);
     let input = text_input("Wort oder Wortgruppe, z. B. Anzeige:", &form.text)
         .id(INPUT_ID)
-        .on_input(|t| Message::Mute(Event::Text(t)))
+        .on_input(|t| Message::Rules(Event::Text(t)))
         .on_submit(event(Event::Add))
         .padding([9, 14])
         .size(14)
         .style(style::input)
         .width(Fill);
-    let valid = mute::Matcher::new(&form.text, None).is_some();
-    let add = button(text("Stummschalten").size(13))
+    let valid = rules::Matcher::new(&form.text, None).is_some();
+    let add = button(text(label(form.effect)).size(13))
         .padding([9, 14])
         .style(style::accent)
         .on_press_maybe(valid.then_some(event(Event::Add)));
     let mut content = column![row![input, add].spacing(8).align_y(Alignment::Center)].spacing(12);
 
+    let effects = Effect::ALL.map(|e| tool(label(e), e == form.effect, Some(event(Event::Effect(e)))));
+    content = content.push(labeled("Artikel", row(effects).spacing(6).wrap().into()));
     if !form.suggestions.is_empty() {
         let chips = form.suggestions.iter().map(|s| tool(s, *s == form.text, Some(event(Event::Pick(s.clone())))));
         content = content.push(labeled("Aus dem Artikel", row(chips).spacing(6).wrap().into()));
@@ -119,6 +127,8 @@ pub fn view<'a>(app: &'a App, form: &'a Form) -> Element<'a, Message> {
     if valid {
         let count = match form.hits.len() {
             0 => "Trifft derzeit keinen Artikel".to_string(),
+            // Gemerkt wird nur, was neu dazukommt.
+            n if form.effect == Effect::Star => format!("Gilt für neue Artikel. Von den vorhandenen passen {n}:"),
             1 => "Trifft 1 Artikel:".to_string(),
             n => format!("Trifft {n} Artikel, zum Beispiel:"),
         };
@@ -129,7 +139,7 @@ pub fn view<'a>(app: &'a App, form: &'a Form) -> Element<'a, Message> {
         content = content.push(container(hits).padding([8, 12]).width(Fill).clip(true).style(style::keycap));
     }
 
-    let title = text("Stummgeschaltet").size(13).font(BOLD).color(style::ACCENT);
+    let title = text("Regeln").size(13).font(BOLD).color(style::ACCENT);
     content = content.push(container(title).padding(iced::padding::top(6)));
     if form.rules.is_empty() {
         content = content.push(text("Noch keine Regeln").size(13).color(style::DIM));
@@ -137,14 +147,22 @@ pub fn view<'a>(app: &'a App, form: &'a Form) -> Element<'a, Message> {
         let rules = form.rules.iter().map(|(rule, hits)| view_rule(app, rule, *hits));
         content = content.push(column(rules).spacing(4));
     }
-    let note = "Gesucht wird in Titel und Schlagwörtern. Gemerkte Artikel bleiben sichtbar, \
-                h blendet Stummgeschaltetes vorübergehend ein.";
+    let note = "Gesucht wird in Titel und Schlagwörtern. Gemerkte Artikel bleiben immer sichtbar, \
+                h blendet Ausgeblendetes vorübergehend ein.";
     content = content.push(text(note).size(12).color(style::DIM));
     scrollable(content.padding(iced::padding::right(16))).direction(slim()).style(style::scroll).into()
 }
 
-fn labeled<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
-    row![text(label).size(12).color(style::DIM).width(100), container(control).width(Fill)]
+fn label(effect: Effect) -> &'static str {
+    match effect {
+        Effect::Mute => "Ausblenden",
+        Effect::Highlight => "Hervorheben",
+        Effect::Star => "Merken",
+    }
+}
+
+fn labeled<'a>(name: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
+    row![text(name).size(12).color(style::DIM).width(100), container(control).width(Fill)]
         .align_y(Alignment::Center)
         .into()
 }
@@ -157,10 +175,10 @@ fn view_rule<'a>(app: &App, rule: &'a Rule, hits: usize) -> Element<'a, Message>
     let remove = button(text("×").size(18).line_height(1.0))
         .padding([2, 8])
         .style(style::clear)
-        .on_press(Message::Mute(Event::Remove(rule.id)));
+        .on_press(Message::Rules(Event::Remove(rule.id)));
     row![
         container(text(&rule.text).size(14).wrapping(text::Wrapping::None)).width(Fill).clip(true),
-        text(format!("{scope} · {hits} Artikel")).size(12).color(style::DIM),
+        text(format!("{} · {scope} · {hits} Artikel", label(rule.effect))).size(12).color(style::DIM),
         tooltip(remove, hint("Regel entfernen"), tooltip::Position::Left).gap(6),
     ]
     .spacing(10)

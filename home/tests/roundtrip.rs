@@ -1,6 +1,7 @@
 //! Homeserver und Client gegeneinander, ohne NewsBlur.
 
 use reader_core::config::HomeServer;
+use reader_core::rules::{Effect, RuleSync, SharedRules};
 use reader_core::{now, sync::sync, Config, Db, Feed, Story};
 use reader_home::server::{self, ServeOptions};
 use std::time::Duration;
@@ -106,17 +107,33 @@ fn desktop_syncs_through_homeserver_and_falls_back() {
     assert_eq!(sync(&mut desk, src.as_mut(), &desk_cfg).unwrap().new_stories, 0);
 
     // Stummgeschaltete Wörter gelten auf allen Geräten, gelöschte Regeln verschwinden überall.
-    let words = |db: &Db| db.mutes().unwrap().into_iter().map(|(r, _)| r.text).collect::<Vec<_>>();
-    desk.add_mute("Artikel", Some("1")).unwrap();
+    let words = |db: &Db| db.rules().unwrap().into_iter().map(|(r, _)| r.text).collect::<Vec<_>>();
+    desk.add_rule("Artikel", Some("1"), Effect::Mute).unwrap();
     sync(&mut desk, src.as_mut(), &desk_cfg).unwrap();
     let r = sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
-    assert_eq!((r.changed_mutes, r.state_error, words(&laptop)), (1, None, vec!["Artikel".to_string()]));
+    assert_eq!((r.changed_rules, r.state_error, words(&laptop)), (1, None, vec!["Artikel".to_string()]));
     assert_eq!(laptop.feeds_with_unread(true).unwrap()[0].1, 0, "gleich angewendet");
-    let rule = laptop.mutes().unwrap()[0].0.id;
-    laptop.remove_mute(rule).unwrap();
+    let rule = laptop.rules().unwrap()[0].0.id;
+    laptop.remove_rule(rule).unwrap();
     sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
     sync(&mut desk, src.as_mut(), &desk_cfg).unwrap();
     assert!(words(&desk).is_empty() && words(&server_db).is_empty());
+
+    // Ein Gerät mit älterer Version bekommt nur Stummschaltungen und löscht die übrigen Regeln nicht.
+    desk.add_rule("Rust", None, Effect::Highlight).unwrap();
+    desk.add_rule("Werbung", None, Effect::Mute).unwrap();
+    sync(&mut desk, src.as_mut(), &desk_cfg).unwrap();
+    let old_device = |device: &RuleSync| -> SharedRules {
+        let http = reqwest::blocking::Client::new();
+        let rb = http.post(format!("http://{listen}/api/mutes")).bearer_auth(&token).json(device);
+        rb.send().unwrap().error_for_status().unwrap().json().unwrap()
+    };
+    let shared = old_device(&RuleSync::default());
+    assert_eq!(shared.rules.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Werbung"]);
+    old_device(&RuleSync { base: shared, rules: vec![] });
+    assert_eq!(words(&server_db), ["Rust"]);
+    sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
+    assert_eq!(laptop.rules().unwrap()[0].0.effect, Effect::Highlight);
 
     // Falscher Token wird abgelehnt.
     let mut bad = desk_cfg.clone();

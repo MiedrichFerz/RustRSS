@@ -1,6 +1,6 @@
 use crate::config::Retention;
 use crate::model::{Feed, Story};
-use crate::mute::{Matcher, Mute, MuteSync, Rule, SharedMutes};
+use crate::rules::{Effect, Matcher, Rule, RuleSync, SharedRules, WordRule};
 use crate::related::{analyze, Doc};
 use crate::now;
 use crate::source::{StateChanges, StoryState};
@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS similar (
     PRIMARY KEY (story_id, other_id)
 ) WITHOUT ROWID;
 
--- Stummgeschaltete Wörter, feed_id NULL = alle Blogs.
+-- Regeln für Wörter, feed_id NULL = alle Blogs. Was sie bewirken, steht in `effect` (siehe migrate).
 CREATE TABLE IF NOT EXISTS mutes (
     id      INTEGER PRIMARY KEY,
     text    TEXT NOT NULL,
@@ -115,8 +115,8 @@ CREATE TRIGGER stories_au AFTER UPDATE OF title, author, tags, content, full_tex
 END;
 "#;
 
-/// Stummschalt-Regeln nach dem letzten Abgleich mit dem Homeserver.
-const MUTES_BASE: &str = "mutes_synced";
+/// Regeln nach dem letzten Abgleich mit dem Homeserver.
+const RULES_BASE: &str = "mutes_synced";
 
 /// So viele Artikel zeigt eine Liste höchstens, wenn nichts anderes verlangt ist.
 pub const DEFAULT_LIMIT: u32 = 500;
@@ -689,19 +689,19 @@ impl Db {
 
     // ---------- Aufbewahrung ----------
 
-    // ---------- Stummschalten ----------
+    // ---------- Regeln für Wörter ----------
 
     /// Alle Regeln mit der Anzahl betroffener Artikel, neueste zuerst.
-    pub fn mutes(&self) -> Result<Vec<(Rule, usize)>> {
-        let mut stmt = self.conn.prepare("SELECT id, text, feed_id FROM mutes ORDER BY id DESC")?;
+    pub fn rules(&self) -> Result<Vec<(Rule, usize)>> {
+        let mut stmt = self.conn.prepare("SELECT id, text, feed_id, effect FROM mutes ORDER BY id DESC")?;
         let rules: Vec<Rule> = stmt
-            .query_map([], |r| Ok(Rule { id: r.get(0)?, text: r.get(1)?, feed_id: r.get(2)? }))?
+            .query_map([], |r| Ok(Rule { id: r.get(0)?, text: r.get(1)?, feed_id: r.get(2)?, effect: effect_from(r, 3)? }))?
             .collect::<Result<_, _>>()?;
-        rules.into_iter().map(|r| Ok((r.clone(), self.mute_matches(&r.text, r.feed_id.as_deref())?.len()))).collect()
+        rules.into_iter().map(|r| Ok((r.clone(), self.rule_matches(&r.text, r.feed_id.as_deref())?.len()))).collect()
     }
 
     /// Titel der Artikel, die eine Regel treffen würde, neueste zuerst.
-    pub fn mute_matches(&self, text: &str, feed_id: Option<&str>) -> Result<Vec<String>> {
+    pub fn rule_matches(&self, text: &str, feed_id: Option<&str>) -> Result<Vec<String>> {
         let Some(m) = Matcher::new(text, feed_id) else { return Ok(Vec::new()) };
         let mut stmt = self.conn.prepare("SELECT feed_id, title, tags FROM stories ORDER BY published DESC")?;
         let mut rows = stmt.query([])?;
@@ -716,111 +716,136 @@ impl Db {
     }
 
     /// Legt eine Regel an. `false`, wenn es sie schon gibt oder der Text nichts Suchbares enthält.
-    pub fn add_mute(&mut self, text: &str, feed_id: Option<&str>) -> Result<bool> {
+    pub fn add_rule(&mut self, text: &str, feed_id: Option<&str>, effect: Effect) -> Result<bool> {
         let text = text.trim();
         if Matcher::new(text, feed_id).is_none() {
             return Ok(false);
         }
         let n = self.conn.execute(
-            "INSERT INTO mutes(text, feed_id) SELECT ?1, ?2
-             WHERE NOT EXISTS (SELECT 1 FROM mutes WHERE text = ?1 COLLATE NOCASE AND feed_id IS ?2)",
-            params![text, feed_id],
+            "INSERT INTO mutes(text, feed_id, effect) SELECT ?1, ?2, ?3
+             WHERE NOT EXISTS (SELECT 1 FROM mutes WHERE text = ?1 COLLATE NOCASE AND feed_id IS ?2 AND effect = ?3)",
+            params![text, feed_id, effect.as_str()],
         )?;
-        self.apply_mutes()?;
+        self.apply_rules()?;
         Ok(n > 0)
     }
 
-    pub fn remove_mute(&mut self, id: i64) -> Result<()> {
+    pub fn remove_rule(&mut self, id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM mutes WHERE id = ?1", [id])?;
-        self.apply_mutes()
+        self.apply_rules()
     }
 
-    fn mute_list(&self) -> Result<Vec<Mute>> {
-        let mut stmt = self.conn.prepare("SELECT text, feed_id FROM mutes ORDER BY id")?;
-        Ok(stmt.query_map([], |r| Ok(Mute { text: r.get(0)?, feed_id: r.get(1)? }))?.collect::<Result<_, _>>()?)
+    fn rule_list(&self) -> Result<Vec<WordRule>> {
+        let mut stmt = self.conn.prepare("SELECT text, feed_id, effect FROM mutes ORDER BY id")?;
+        Ok(stmt.query_map([], |r| Ok(WordRule { text: r.get(0)?, feed_id: r.get(1)?, effect: effect_from(r, 2)? }))?.collect::<Result<_, _>>()?)
     }
 
     /// Ergänzt und löscht Regeln in einem Schritt und gibt zurück, wie viele sich geändert haben.
-    fn change_mutes<'a>(
+    fn change_rules<'a>(
         &mut self,
-        add: impl Iterator<Item = &'a Mute>,
-        remove: impl Iterator<Item = &'a Mute>,
+        add: impl Iterator<Item = &'a WordRule>,
+        remove: impl Iterator<Item = &'a WordRule>,
     ) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut n = 0;
         for m in remove {
             n += tx.execute(
-                "DELETE FROM mutes WHERE text = ?1 COLLATE NOCASE AND feed_id IS ?2",
-                params![m.text, m.feed_id],
+                "DELETE FROM mutes WHERE text = ?1 COLLATE NOCASE AND feed_id IS ?2 AND effect = ?3",
+                params![m.text, m.feed_id, m.effect.as_str()],
             )?;
         }
         for m in add.filter(|m| Matcher::new(&m.text, None).is_some()) {
             n += tx.execute(
-                "INSERT INTO mutes(text, feed_id) SELECT ?1, ?2
-                 WHERE NOT EXISTS (SELECT 1 FROM mutes WHERE text = ?1 COLLATE NOCASE AND feed_id IS ?2)",
-                params![m.text.trim(), m.feed_id],
+                "INSERT INTO mutes(text, feed_id, effect) SELECT ?1, ?2, ?3
+                 WHERE NOT EXISTS
+                     (SELECT 1 FROM mutes WHERE text = ?1 COLLATE NOCASE AND feed_id IS ?2 AND effect = ?3)",
+                params![m.text.trim(), m.feed_id, m.effect.as_str()],
             )?;
         }
         tx.commit()?;
         if n > 0 {
-            self.apply_mutes()?;
+            self.apply_rules()?;
         }
         Ok(n)
     }
 
     /// Gerät: eigene Regeln und der Stand nach dem letzten Abgleich.
-    pub fn mutes_to_sync(&self) -> Result<MuteSync> {
-        let base = self.get_kv(MUTES_BASE)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
-        Ok(MuteSync { base, rules: self.mute_list()? })
+    pub fn rules_to_sync(&self) -> Result<RuleSync> {
+        let base = self.get_kv(RULES_BASE)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        Ok(RuleSync { base, rules: self.rule_list()? })
     }
 
     /// Gerät: übernimmt den gemeinsamen Stand. Was seit `sent` hier geändert wurde, bleibt für den
     /// nächsten Abgleich stehen.
-    pub fn adopt_mutes(&mut self, sent: &MuteSync, shared: &SharedMutes) -> Result<usize> {
+    pub fn adopt_rules(&mut self, sent: &RuleSync, shared: &SharedRules) -> Result<usize> {
         let add = shared.rules.iter().filter(|m| !m.is_in(&sent.rules));
-        let n = self.change_mutes(add, sent.rules.iter().filter(|m| !m.is_in(&shared.rules)))?;
-        self.set_kv(MUTES_BASE, &serde_json::to_string(shared)?)?;
+        let n = self.change_rules(add, sent.rules.iter().filter(|m| !m.is_in(&shared.rules)))?;
+        self.set_kv(RULES_BASE, &serde_json::to_string(shared)?)?;
         Ok(n)
     }
 
     /// Server: arbeitet die Änderungen eines Geräts ein und gibt den gemeinsamen Stand zurück.
     /// `store` ist die Kennung dieser Datenbank.
-    pub fn merge_mutes(&mut self, store: &str, device: &MuteSync) -> Result<SharedMutes> {
-        let base: &[Mute] = if device.base.store == store { &device.base.rules } else { &[] };
+    pub fn merge_rules(&mut self, store: &str, device: &RuleSync) -> Result<SharedRules> {
+        let base: &[WordRule] = if device.base.store == store { &device.base.rules } else { &[] };
         let add = device.rules.iter().filter(|m| !m.is_in(base));
-        self.change_mutes(add, base.iter().filter(|m| !m.is_in(&device.rules)))?;
-        Ok(SharedMutes { store: store.into(), rules: self.mute_list()? })
+        self.change_rules(add, base.iter().filter(|m| !m.is_in(&device.rules)))?;
+        Ok(SharedRules { store: store.into(), rules: self.rule_list()? })
     }
 
     /// Wendet die Regeln auf alle Artikel an, nach Änderungen und nach jedem Sync.
     /// Der Gelesen-Status bleibt unberührt, so lässt sich jede Regel folgenlos zurücknehmen.
-    pub fn apply_mutes(&mut self) -> Result<()> {
+    pub fn apply_rules(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare("SELECT text, feed_id FROM mutes")?;
-            let rules: Vec<Matcher> = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter_map(|(text, feed)| Matcher::new(&text, feed.as_deref()))
-                .collect();
+            let matchers = |effect| matchers(&tx, effect);
+            let (mute, highlight) = (matchers(Effect::Mute)?, matchers(Effect::Highlight)?);
             let mut changed = Vec::new();
-            let mut stmt = tx.prepare("SELECT rowid, feed_id, title, tags, muted FROM stories")?;
+            let mut stmt = tx.prepare("SELECT rowid, feed_id, title, tags, muted, highlighted FROM stories")?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 let (feed, title, tags) = (r.get_ref(1)?.as_str()?, r.get_ref(2)?.as_str()?, r.get_ref(3)?.as_str()?);
-                let muted = rules.iter().any(|m| m.matches(feed, title, tags));
-                if muted != r.get::<_, bool>(4)? {
-                    changed.push((r.get::<_, i64>(0)?, muted));
+                let hit = |rules: &[Matcher]| rules.iter().any(|m| m.matches(feed, title, tags));
+                let state = (hit(&mute), hit(&highlight));
+                if state != (r.get::<_, bool>(4)?, r.get::<_, bool>(5)?) {
+                    changed.push((r.get::<_, i64>(0)?, state));
                 }
             }
-            let mut stmt = tx.prepare("UPDATE stories SET muted = ?2 WHERE rowid = ?1")?;
-            for (rowid, muted) in changed {
-                stmt.execute(params![rowid, muted])?;
+            let mut stmt = tx.prepare("UPDATE stories SET muted = ?2, highlighted = ?3 WHERE rowid = ?1")?;
+            for (rowid, (muted, highlighted)) in changed {
+                stmt.execute(params![rowid, muted, highlighted])?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// IDs aller hervorgehobenen Artikel.
+    pub fn highlighted(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM stories WHERE highlighted = 1")?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Merkt von den neuen Artikeln `ids` die, auf die eine Regel passt. Nur neue, damit ein
+    /// entfernter Stern nicht wiederkommt. Gelesenes und Ausgeblendetes bleibt, wie es ist.
+    pub fn star_by_rules(&self, ids: &[String]) -> Result<usize> {
+        let rules = matchers(&self.conn, Effect::Star)?;
+        if rules.is_empty() {
+            return Ok(0);
+        }
+        let mut n = 0;
+        let mut stmt = self.conn.prepare(
+            "SELECT feed_id, title, tags FROM stories WHERE id = ?1 AND starred = 0 AND read = 0 AND muted = 0",
+        )?;
+        for id in ids {
+            let story: Option<(String, String, String)> =
+                stmt.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            if story.is_some_and(|(feed, title, tags)| rules.iter().any(|m| m.matches(&feed, &title, &tags))) {
+                self.set_starred(id, true)?;
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     // ---------- Volltext ----------
@@ -926,6 +951,18 @@ impl Db {
     }
 }
 
+fn effect_from(r: &Row, col: usize) -> rusqlite::Result<Effect> {
+    Ok(Effect::parse(r.get_ref(col)?.as_str()?).unwrap_or_default())
+}
+
+fn matchers(conn: &Connection, effect: Effect) -> Result<Vec<Matcher>> {
+    let mut stmt = conn.prepare("SELECT text, feed_id FROM mutes WHERE effect = ?1")?;
+    let rules = stmt
+        .query_map([effect.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rules.into_iter().filter_map(|(text, feed)| Matcher::new(&text, feed.as_deref())).collect())
+}
+
 /// Ergänzt ältere Datenbanken um neue Spalten.
 fn migrate(conn: &Connection) -> Result<()> {
     let has_favicon: bool = conn.query_row(
@@ -970,6 +1007,19 @@ fn migrate(conn: &Connection) -> Result<()> {
     )?;
     if !has_muted {
         conn.execute_batch("ALTER TABLE stories ADD COLUMN muted INTEGER NOT NULL DEFAULT 0")?;
+    }
+    let has_effect: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('mutes') WHERE name = 'effect'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_effect {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE mutes ADD COLUMN effect TEXT NOT NULL DEFAULT 'mute';
+             ALTER TABLE stories ADD COLUMN highlighted INTEGER NOT NULL DEFAULT 0;
+             COMMIT;",
+        )?;
     }
     Ok(())
 }
@@ -1188,19 +1238,47 @@ mod tests {
             ids.sort();
             ids
         };
-        assert!(db.add_mute(" Anzeige: ", None).unwrap());
-        assert!(!db.add_mute("anzeige:", None).unwrap(), "doppelte Regel");
-        assert!(!db.add_mute(":", None).unwrap());
+        assert!(db.add_rule(" Anzeige: ", None, Effect::Mute).unwrap());
+        assert!(!db.add_rule("anzeige:", None, Effect::Mute).unwrap(), "doppelte Regel");
+        assert!(!db.add_rule(":", None, Effect::Mute).unwrap());
         assert_eq!(ids(&db, false), ["ok", "star"]);
         assert_eq!(ids(&db, true).len(), 3);
         assert_eq!(db.feeds_with_unread(false).unwrap()[0].1, 2);
-        let rules = db.mutes().unwrap();
+        let rules = db.rules().unwrap();
         assert_eq!((rules.len(), rules[0].1), (1, 2));
         // „Alles gelesen“ lässt Ausgeblendetes in Ruhe.
         assert_eq!(db.mark_all_read(None, now() + 10).unwrap(), 2);
-        db.remove_mute(rules[0].0.id).unwrap();
+        db.remove_rule(rules[0].0.id).unwrap();
         assert_eq!(ids(&db, false).len(), 3);
         assert!(!db.story("ad").unwrap().unwrap().read);
+    }
+
+    #[test]
+    fn rules_highlight_and_star() {
+        let mut db = Db::open_in_memory().unwrap();
+        let add = |db: &Db, id: &str, title: &str, read| db.insert_story(&story(id, title, now()), read).unwrap();
+        add(&db, "alt", "Rust 1.99 ist da", false);
+        assert!(db.add_rule("Rust 1", None, Effect::Highlight).unwrap());
+        assert!(db.add_rule("rust 1", None, Effect::Star).unwrap(), "gleiches Wort, andere Wirkung");
+        assert!(!db.add_rule("RUST 1", None, Effect::Star).unwrap());
+        assert_eq!(db.highlighted().unwrap(), HashSet::from(["alt".to_string()]));
+        assert!(!db.story("alt").unwrap().unwrap().starred, "gemerkt werden nur neue Artikel");
+        assert_eq!(db.stories(&StoryFilter::default()).unwrap().len(), 1, "nichts ausgeblendet");
+
+        add(&db, "neu", "Rust 1.100 ist da", false);
+        add(&db, "gelesen", "Rust 1.100 im Test", true);
+        add(&db, "anderes", "Go 2", false);
+        add(&db, "stumm", "Anzeige: Rust 1 lernen", false);
+        db.add_rule("Anzeige:", None, Effect::Mute).unwrap();
+        let ids = ["neu", "gelesen", "anderes", "stumm"].map(String::from);
+        assert_eq!(db.star_by_rules(&ids).unwrap(), 1);
+        assert!(db.story("neu").unwrap().unwrap().starred);
+        assert_eq!(db.outbox().unwrap().len(), 1, "geht auch an NewsBlur");
+        assert_eq!(db.highlighted().unwrap().len(), 4);
+        for (rule, _) in db.rules().unwrap() {
+            db.remove_rule(rule.id).unwrap();
+        }
+        assert!(db.highlighted().unwrap().is_empty() && db.story("neu").unwrap().unwrap().starred);
     }
 
     #[test]
@@ -1208,24 +1286,24 @@ mod tests {
         let mut server = Db::open_in_memory().unwrap();
         let (mut mac, mut pc) = (Db::open_in_memory().unwrap(), Db::open_in_memory().unwrap());
         let sync = |device: &mut Db, server: &mut Db, store: &str| {
-            let sent = device.mutes_to_sync().unwrap();
-            let shared = server.merge_mutes(store, &sent).unwrap();
-            device.adopt_mutes(&sent, &shared).unwrap()
+            let sent = device.rules_to_sync().unwrap();
+            let shared = server.merge_rules(store, &sent).unwrap();
+            device.adopt_rules(&sent, &shared).unwrap()
         };
         let texts = |db: &Db| {
-            let mut t: Vec<String> = db.mute_list().unwrap().into_iter().map(|m| m.text).collect();
+            let mut t: Vec<String> = db.rule_list().unwrap().into_iter().map(|m| m.text).collect();
             t.sort();
             t.join(",")
         };
         let remove = |db: &mut Db, text: &str| {
-            let id = db.mutes().unwrap().into_iter().find(|(r, _)| r.text == text).unwrap().0.id;
-            db.remove_mute(id).unwrap();
+            let id = db.rules().unwrap().into_iter().find(|(r, _)| r.text == text).unwrap().0.id;
+            db.remove_rule(id).unwrap();
         };
         // Beide hatten schon Regeln: zusammenlegen, ohne Doppelte.
-        mac.add_mute("Anzeige:", None).unwrap();
-        mac.add_mute("Lego", Some("1")).unwrap();
-        pc.add_mute("anzeige:", None).unwrap();
-        pc.add_mute("Fußball", None).unwrap();
+        mac.add_rule("Anzeige:", None, Effect::Mute).unwrap();
+        mac.add_rule("Lego", Some("1"), Effect::Mute).unwrap();
+        pc.add_rule("anzeige:", None, Effect::Mute).unwrap();
+        pc.add_rule("Fußball", None, Effect::Mute).unwrap();
         assert_eq!(sync(&mut mac, &mut server, "s1"), 0);
         assert_eq!(sync(&mut pc, &mut server, "s1"), 1);
         assert_eq!(sync(&mut mac, &mut server, "s1"), 1);
@@ -1236,11 +1314,11 @@ mod tests {
         sync(&mut pc, &mut server, "s1");
         assert_eq!((sync(&mut mac, &mut server, "s1"), texts(&mac)), (1, "Fußball,Lego".into()));
         // Während des Abgleichs geändert: geht nicht verloren.
-        let sent = mac.mutes_to_sync().unwrap();
-        mac.add_mute("Neu", None).unwrap();
+        let sent = mac.rules_to_sync().unwrap();
+        mac.add_rule("Neu", None, Effect::Mute).unwrap();
         remove(&mut mac, "Lego");
-        let shared = server.merge_mutes("s1", &sent).unwrap();
-        mac.adopt_mutes(&sent, &shared).unwrap();
+        let shared = server.merge_rules("s1", &sent).unwrap();
+        mac.adopt_rules(&sent, &shared).unwrap();
         assert_eq!(texts(&mac), "Fußball,Neu");
         sync(&mut mac, &mut server, "s1");
         assert_eq!(texts(&server), "Fußball,Neu");

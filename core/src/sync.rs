@@ -8,7 +8,7 @@
 //!    Wochen von selbst als gelesen markiert, lokal ungelesen bleiben.
 //! 4. Übernehmen, was andere Geräte an älteren Artikeln geändert haben.
 //! 5. Aufräumen nach den Aufbewahrungsregeln.
-//! 6. Stummgeschaltetes ausblenden.
+//! 6. Regeln anwenden: ausblenden, hervorheben, Neues merken.
 //! 7. Doppelte und ähnliche Artikel suchen.
 
 use crate::config::Config;
@@ -30,8 +30,10 @@ pub struct SyncReport {
     /// Auf anderen Geräten gelesen oder gemerkt.
     pub changed_states: usize,
     pub removed_stories: usize,
-    /// Von anderen Geräten übernommene oder dort gelöschte Stummschalt-Regeln.
-    pub changed_mutes: usize,
+    /// Automatisch gemerkte neue Artikel.
+    pub starred: usize,
+    /// Von anderen Geräten übernommene oder dort gelöschte Regeln.
+    pub changed_rules: usize,
     /// Warum der Abgleich mit anderen Geräten nicht geklappt hat. Der übrige Sync läuft trotzdem.
     pub state_error: Option<String>,
 }
@@ -50,8 +52,11 @@ impl std::fmt::Display for SyncReport {
             self.pushed,
             self.removed_stories
         )?;
-        if self.changed_mutes > 0 {
-            write!(f, ", {} Regeln zum Stummschalten abgeglichen", self.changed_mutes)?;
+        if self.starred > 0 {
+            write!(f, ", {} automatisch gemerkt", self.starred)?;
+        }
+        if self.changed_rules > 0 {
+            write!(f, ", {} Regeln abgeglichen", self.changed_rules)?;
         }
         match &self.state_error {
             Some(e) => write!(f, " – Abgleich mit anderen Geräten fehlgeschlagen: {e}"),
@@ -84,12 +89,13 @@ pub fn sync(db: &mut Db, src: &mut dyn FeedSource, cfg: &Config) -> Result<SyncR
         i64::MIN
     };
 
+    let mut new_ids = Vec::new();
     for s in &stories {
         match db.local_state(&s.id)? {
             None => {
                 let read = s.read && s.published >= auto_read_before;
                 db.insert_story(s, read).with_context(|| format!("Artikel {} speichern", s.id))?;
-                report.new_stories += 1;
+                new_ids.push(s.id.clone());
             }
             Some(local) => {
                 db.update_story_content(s, !local.pending)
@@ -109,7 +115,7 @@ pub fn sync(db: &mut Db, src: &mut dyn FeedSource, cfg: &Config) -> Result<SyncR
             for s in missing.iter().filter(|s| s.published >= keep_since) {
                 if db.local_state(&s.id)?.is_none() {
                     db.insert_story(s, s.read).with_context(|| format!("Artikel {} speichern", s.id))?;
-                    report.new_stories += 1;
+                    new_ids.push(s.id.clone());
                 }
             }
         }
@@ -132,15 +138,19 @@ pub fn sync(db: &mut Db, src: &mut dyn FeedSource, cfg: &Config) -> Result<SyncR
         Err(e) => report.state_error = Some(format!("{e:#}")),
     }
 
-    let mutes = db.mutes_to_sync()?;
-    match src.sync_mutes(&mutes) {
-        Ok(Some(shared)) => report.changed_mutes = db.adopt_mutes(&mutes, &shared)?,
+    let rules = db.rules_to_sync()?;
+    match src.sync_rules(&rules) {
+        Ok(Some(shared)) => report.changed_rules = db.adopt_rules(&rules, &shared)?,
         Ok(None) => {}
         Err(e) => report.state_error = Some(format!("{e:#}")),
     }
 
     report.removed_stories = db.cleanup(&cfg.retention).context("Aufräumen")?;
-    db.apply_mutes().context("Stummschalten")?;
+    report.new_stories = new_ids.len();
+    db.apply_rules().context("Regeln anwenden")?;
+    if !src.stars_by_rules() {
+        report.starred = db.star_by_rules(&new_ids).context("Automatisch merken")?;
+    }
     db.update_relations().context("Doppelte und ähnliche Artikel suchen")?;
     db.set_kv(LAST_SYNC, &started.to_string())?;
     Ok(report)

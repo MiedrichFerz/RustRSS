@@ -3,7 +3,7 @@
 
 mod article_view;
 mod bundles;
-mod mute;
+mod rules;
 mod overview;
 mod pictures;
 mod preview;
@@ -28,7 +28,7 @@ use reader_core::text::decode_entities;
 use reader_core::{now, sync::sync, Config, Db, Feed, Sort, Story, StoryFilter, DEFAULT_LIMIT};
 use bundles::Bundles;
 use overview::Period;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use reader_newsblur::NewsBlur;
 use std::time::Duration;
 
@@ -72,7 +72,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["G"], "im Überblick alle Berichte auf- / zuklappen"),
     (&["s"], "merken"),
     (&["z"], "aufschieben"),
-    (&["x"], "Wörter stummschalten"),
+    (&["x"], "Regeln für Wörter: ausblenden, hervorheben, merken"),
     (&["c"], "Link kopieren"),
     (&["+", "-"], "Schrift größer / kleiner"),
     (if cfg!(target_os = "macos") { &["Cmd +", "Cmd -"] } else { &["Strg +", "Strg -"] }, "Oberfläche größer / kleiner"),
@@ -137,7 +137,7 @@ struct LoginForm {
 enum Dialog {
     Help,
     Settings,
-    Mute,
+    Rules,
 }
 
 enum Screen {
@@ -182,7 +182,7 @@ struct App {
     /// Zeitpunkt des letzten Bildes, für die Animation des Schiebereglers.
     now: Instant,
     dialog: Option<Dialog>,
-    mute: mute::Form,
+    rules: rules::Form,
     /// Schnellvorschau mit dem kompletten Artikel.
     preview: Option<Preview>,
     /// Artikel anderer Blogs zum Thema des offenen Artikels.
@@ -190,6 +190,8 @@ struct App {
     show_similar: bool,
     similar_counts: HashMap<String, u32>,
     outdated_counts: HashMap<String, u32>,
+    /// Artikel, die eine Regel hervorhebt.
+    highlighted: HashSet<String>,
     sort: Sort,
     /// Suchtreffer nach Relevanz, bis eine andere Sortierung gewählt wird.
     by_relevance: bool,
@@ -220,7 +222,7 @@ enum Message {
     SetNumber(Number, bool),
     Frame(Instant),
     Dialog(Option<Dialog>),
-    Mute(mute::Event),
+    Rules(rules::Event),
     OpenPreview,
     ClosePreview,
     PreviewLoaded(String, Result<Loaded, String>),
@@ -299,12 +301,13 @@ impl App {
             sliders,
             now: Instant::now(),
             dialog: None,
-            mute: mute::Form::default(),
+            rules: rules::Form::default(),
             preview: None,
             similar: Vec::new(),
             show_similar: false,
             similar_counts: HashMap::new(),
             outdated_counts: HashMap::new(),
+            highlighted: HashSet::new(),
             sort,
             by_relevance: true,
             show_share: false,
@@ -328,7 +331,7 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![keyboard::listen().map(Message::Key)];
-        if self.dialog == Some(Dialog::Mute) {
+        if self.dialog == Some(Dialog::Rules) {
             // Im Eingabefeld nähme Esc sonst nur den Fokus weg.
             subs.push(event::listen_with(|e, status, _| match e {
                 Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. })
@@ -575,30 +578,30 @@ impl App {
         ])
     }
 
-    fn open_mute(&mut self) -> Task<Message> {
-        self.mute = mute::Form::open(&self.db, self.selected());
-        self.dialog = Some(Dialog::Mute);
-        operation::focus(mute::INPUT_ID)
+    fn open_rules(&mut self) -> Task<Message> {
+        self.rules = rules::Form::open(&self.db, self.selected());
+        self.dialog = Some(Dialog::Rules);
+        operation::focus(rules::INPUT_ID)
     }
 
-    fn update_mute(&mut self, event: mute::Event) -> Task<Message> {
+    fn update_rules(&mut self, event: rules::Event) -> Task<Message> {
         // Nach einem Klick geht es im Feld weiter, Enter legt die Regel an.
-        let refocus = matches!(event, mute::Event::Pick(_) | mute::Event::OnlyFeed(_));
-        match self.mute.update(&mut self.db, event) {
+        let refocus = matches!(event, rules::Event::Pick(_) | rules::Event::OnlyFeed(_) | rules::Event::Effect(_));
+        match self.rules.update(&mut self.db, event) {
             Ok(false) => {}
             Ok(true) => {
                 self.reload_nav();
                 // Der offene Artikel bleibt stehen, außer die Regel gilt für ihn.
-                if self.selected().is_some_and(|s| self.mute.hides(s)) {
+                if self.selected().is_some_and(|s| self.rules.hides(s)) {
                     self.reload_stories();
                 } else {
                     self.reload_keeping_open();
                 }
                 self.load_relations();
             }
-            Err(e) => self.status = format!("Stummschalten fehlgeschlagen: {e}"),
+            Err(e) => self.status = format!("Regel nicht gespeichert: {e}"),
         }
-        if refocus { operation::focus(mute::INPUT_ID) } else { Task::none() }
+        if refocus { operation::focus(rules::INPUT_ID) } else { Task::none() }
     }
 
     /// Zeigt einen Artikel aus der Liste rechts an und markiert ihn als gelesen.
@@ -841,7 +844,7 @@ impl App {
             Key::Character("G") if self.in_overview() => self.toggle_expanded(),
             Key::Character("s") => self.toggle_star(),
             Key::Character("z") => self.snooze(),
-            Key::Character("x") => return self.open_mute(),
+            Key::Character("x") => return self.open_rules(),
             Key::Character("c") => return self.share(share::Target::Link),
             Key::Character("b") => return self.flip(Toggle::Pictures),
             Key::Character("e") => self.show_similar = !self.show_similar,
@@ -1003,6 +1006,7 @@ impl App {
     fn load_relations(&mut self) {
         self.similar_counts = self.db.similar_counts().unwrap_or_default();
         self.outdated_counts = self.db.outdated_counts().unwrap_or_default();
+        self.highlighted = self.db.highlighted().unwrap_or_default();
         self.load_similar();
     }
 
@@ -1071,7 +1075,7 @@ impl App {
                 ("Tastenkürzel", scrollable(list).direction(slim()).style(style::scroll).into())
             }
             Dialog::Settings => ("Einstellungen", settings::view(self)),
-            Dialog::Mute => ("Stummschalten", mute::view(self, &self.mute)),
+            Dialog::Rules => ("Regeln für Wörter", rules::view(self, &self.rules)),
         };
         let close = Message::Dialog(None);
         let head = row![
@@ -1140,9 +1144,9 @@ impl App {
                 }
             }
             Message::Frame(at) => self.now = at,
-            Message::Dialog(Some(Dialog::Mute)) => return self.open_mute(),
+            Message::Dialog(Some(Dialog::Rules)) => return self.open_rules(),
             Message::Dialog(d) => self.dialog = d,
-            Message::Mute(e) => return self.update_mute(e),
+            Message::Rules(e) => return self.update_rules(e),
             Message::OpenPreview => return self.open_preview(),
             Message::ClosePreview => return self.close_preview(),
             Message::PreviewLoaded(id, result) => return self.preview_loaded(&id, result),
@@ -1465,7 +1469,7 @@ impl App {
         let main = row![
             tool(if s.starred { "★ Gemerkt" } else { "☆ Merken" }, s.starred, Some(Message::ToggleStar)),
             tool("Aufschieben", false, Some(Message::Snooze)),
-            tool("Stumm", false, Some(Message::Dialog(Some(Dialog::Mute)))),
+            tool("Regeln", false, Some(Message::Dialog(Some(Dialog::Rules)))),
             tool("Vorschau", false, Some(Message::OpenPreview)),
             tool("Teilen", self.show_share, Some(Message::ToggleShare)),
             tool("A−", false, self.font_step(-1)),
@@ -1494,6 +1498,7 @@ impl App {
     /// genau unter der des Themas, so lassen sie sich vergleichen.
     fn view_report<'a>(&'a self, i: usize, s: &'a Story) -> Element<'a, Message> {
         let color = match (Some(i) == self.sel, s.read) {
+            _ if self.highlighted.contains(&s.id) => style::GOLD.scale_alpha(if s.read { 0.75 } else { 1.0 }),
             (true, _) => style::TEXT,
             (_, true) => style::DIM.scale_alpha(0.7),
             _ => style::DIM,
@@ -1524,11 +1529,18 @@ impl App {
             (_, -1) => "▼ ",
             _ => "",
         };
+        // Zugeklappt zeigt der erste Artikel an, dass darunter etwas Hervorgehobenes steckt.
+        let gold = std::iter::once(s).chain(self.bundles.folded(&s.id)).any(|s| self.highlighted.contains(&s.id));
         let small = |t: String| text(t).size(12).color(style::DIM).wrapping(text::Wrapping::None);
         let title = text(format!("{marker}{}", decode_entities(&s.title)))
             .size(14)
             .wrapping(text::Wrapping::None)
-            .color(if s.read { style::DIM } else { style::TEXT })
+            .color(match (gold, s.read) {
+                (true, false) => style::GOLD,
+                (true, true) => style::GOLD.scale_alpha(0.75),
+                (false, true) => style::DIM,
+                (false, false) => style::TEXT,
+            })
             .font(if s.read { FONT } else { BOLD });
         let bundle = self.bundles.info(&s.id);
         let mut digest = row![].spacing(8);

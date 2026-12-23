@@ -151,7 +151,7 @@ den Port ins Internet freizugeben.
 | `G` | im Überblick alle Berichte auf-/zuklappen |
 | `s` | merken |
 | `z` | aufschieben (Standard 3 Tage) |
-| `x` | Wörter stummschalten (auch über „Stumm“ über dem Artikel) |
+| `x` | Regeln für Wörter: ausblenden, hervorheben, merken (auch über „Regeln“ über dem Artikel) |
 | `c` | Link des Artikels kopieren (weitere Ziele unter „Teilen“ über dem Artikel) |
 | `+` / `-` | Schrift im Artikel größer / kleiner |
 | `Strg` / `Cmd` mit `+`, `-`, `0` | ganze Oberfläche größer / kleiner / 100 % (auch in den Einstellungen, gilt je Gerät) |
@@ -160,7 +160,7 @@ den Port ins Internet freizugeben.
 | `t` | Sortierung wechseln: neueste, älteste, nach Blog; im Überblick den Zeitraum |
 | `/` | Suche, Enter springt zum ersten Treffer, Esc oder das × im Feld leert die Suche |
 | `u` | gelesene Artikel und Blogs ohne neue Artikel aus-/einblenden (auch als Schieberegler unten links) |
-| `h` | negativ trainierte und stummgeschaltete Artikel ein-/ausblenden |
+| `h` | negativ trainierte und per Regel ausgeblendete Artikel ein-/ausblenden |
 | `A` `A` | alles in der Ansicht als gelesen (zweimal drücken) |
 | `r` | jetzt synchronisieren |
 | `,` | Einstellungen (auch über das Zahnrad unten rechts) |
@@ -211,16 +211,23 @@ Der Knopf „+ Berichte“ neben dem Titel (Taste `G`) klappt bei allen Themen d
   grau, ist nur dieser eine Bericht gelesen.
 - Der Überblick bündelt immer, auch wenn „Themen bündeln“ in den Einstellungen aus ist.
 
-## Stummschalten
+## Regeln für Wörter
 
-`x` öffnet das Fenster zum Stummschalten. Es schlägt Wörter aus dem offenen Artikel vor und zeigt vorab, welche
-Artikel die Regel trifft. Verwalten lassen sich die Regeln dort oder über die Einstellungen.
+`x` öffnet das Fenster für Regeln. Es schlägt Wörter aus dem offenen Artikel vor und zeigt vorab, welche Artikel die
+Regel trifft. Verwalten lassen sich die Regeln dort oder über die Einstellungen. Eine Regel kann passende Artikel
+
+- **ausblenden:** Sie verschwinden nur aus den Listen und bleiben ungelesen. Ohne die Regel sind sie wieder da.
+  Gemerkte Artikel bleiben sichtbar.
+- **hervorheben:** Die Überschrift steht in Gold. Bei zugeklappten Themen reicht ein passender Bericht darunter.
+- **merken:** Neue Artikel werden automatisch gemerkt, auch bei NewsBlur. Vorhandene ändert die Regel nicht, und ein
+  entfernter Stern kommt nicht wieder. Mit Homeserver merkt der Server, sonst das Gerät beim Sync. Gemerktes bleibt
+  dauerhaft gespeichert, solange „Gemerktes nie löschen“ an ist.
+
+Für alle Regeln gilt:
 
 - Gesucht wird in Titel und Schlagwörtern, wahlweise in allen Blogs oder nur in einem.
 - Ein Wort trifft auch längere Wörter, die damit anfangen („Auto“ → „Autos“). Bis drei Zeichen zählt nur das ganze
   Wort („KI“ trifft „KI-Modell“, aber nicht „Kino“).
-- Stummgeschaltetes verschwindet nur aus den Listen und bleibt ungelesen. Ohne die Regel ist es wieder da.
-- Gemerkte Artikel bleiben sichtbar.
 - Mit Homeserver gelten die Regeln auf allen Geräten, jeweils nach dem nächsten Sync. Hatten mehrere Geräte schon
   Regeln, werden sie zusammengelegt. Gelöschte Regeln verschwinden überall. Ohne Homeserver gelten sie je Gerät.
 
@@ -276,6 +283,6 @@ snooze_days = 3
 ### Ideen
 - [ ] Rückgängig für „alles gelesen“ und „bis hier gelesen“
 - [ ] Gespeicherte Suchen
-- [ ] Benachrichtigung bei bestimmten Themen
+- [ ] Benachrichtigung als weitere Wirkung einer Regel, vom Homeserver über ntfy
 - [ ] Feeds in der App hinzufügen und abbestellen, OPML-Import und -Export
 - [ ] Volltexte vorab laden, etwa für unterwegs

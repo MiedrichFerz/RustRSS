@@ -118,7 +118,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let scale = |up| next_scale(app.scale, up).map(Message::Scale);
     let scale = stepper(format!("{} %", app.scale), scale(false), scale(true));
     let path = Config::path().map(|p| p.display().to_string()).unwrap_or_default();
-    let manage_mutes = tool("Verwalten", false, Some(Message::Dialog(Some(Dialog::Mute))));
+    let manage_rules = tool("Verwalten", false, Some(Message::Dialog(Some(Dialog::Rules))));
     let content = column![
         section("Darstellung"),
         line("Skalierung", "Für die ganze Oberfläche, gilt nur auf diesem Gerät", scale),
@@ -129,7 +129,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         toggle(Toggle::Bundle, "Themen bündeln", "Mehrere Berichte zum selben Thema stehen in einer Zeile"),
         toggle(Toggle::UnreadOnly, "Gelesenes ausblenden", "Auch Blogs ohne neue Artikel verschwinden"),
         toggle(Toggle::Pictures, "Bilder laden", "Ausgeschaltet stehen dort nur Links"),
-        line("Stummgeschaltete Wörter", "Blendet passende Artikel aus", manage_mutes),
+        line("Regeln für Wörter", "Artikel ausblenden, hervorheben oder merken", manage_rules),
         section("Synchronisierung"),
         number(Number::SyncInterval, "Automatisch alle", "Solange die App läuft"),
         number(Number::SnoozeDays, "Aufschieben um", "So lange verschwindet ein aufgeschobener Artikel"),
