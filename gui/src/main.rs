@@ -91,6 +91,7 @@ fn main() -> iced::Result {
         .title(App::title)
         .subscription(App::subscription)
         .theme(|app: &App| app.theme.clone())
+        .default_font(FONT)
         .window(window::Settings {
             size: iced::Size::new(1400.0, 860.0),
             icon: window::icon::from_file_data(LOGO, None).ok(),
@@ -1240,7 +1241,7 @@ impl App {
                 Nav::Folder(f) => (f.as_str(), sum(Some(f)), 0.0, true),
                 Nav::Feed(f, c) => (f.title.as_str(), *c, if f.folder.is_empty() { 0.0 } else { 12.0 }, false),
             };
-            let label = text(label).size(14).wrapping(text::Wrapping::None).font(if bold { BOLD } else { Font::DEFAULT });
+            let label = text(label).size(14).wrapping(text::Wrapping::None).font(if bold { BOLD } else { FONT });
             // Titel wird abgeschnitten, der Zähler bleibt immer sichtbar.
             let label = container(label).width(Fill).clip(true);
             let count: Element<'_, Message> = if count > 0 {
@@ -1379,7 +1380,7 @@ impl App {
             .size(14)
             .wrapping(text::Wrapping::None)
             .color(if s.read { style::DIM } else { style::TEXT })
-            .font(if s.read { Font::DEFAULT } else { BOLD });
+            .font(if s.read { FONT } else { BOLD });
         let bundle = self.bundles.info(&s.id);
         let mut digest = row![].spacing(8);
         if let Some((topic, _)) = bundle.filter(|(topic, _)| !topic.is_empty()) {
@@ -1459,7 +1460,10 @@ impl App {
     }
 }
 
-const BOLD: Font = Font { weight: font::Weight::Bold, ..Font::DEFAULT };
+/// Schrift der Oberfläche. Auf dem Mac findet iced zur Standardschrift keinen fetten Schnitt und nähme
+/// dafür die Programmierschrift Menlo. Helvetica Neue ist dort immer da, auch fett und kursiv.
+const FONT: Font = if cfg!(target_os = "macos") { Font::with_name("Helvetica Neue") } else { Font::DEFAULT };
+const BOLD: Font = Font { weight: font::Weight::Bold, ..FONT };
 
 /// Das Sync-Icon in allen Drehstellungen, gegen den Uhrzeigersinn.
 fn sync_icons() -> Vec<svg::Handle> {

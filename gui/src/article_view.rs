@@ -1,7 +1,7 @@
 //! Stellt die Bausteine eines Artikels dar.
 
 use crate::pictures::{Picture, Pictures};
-use crate::{style, Message, BOLD};
+use crate::{style, Message, BOLD, FONT};
 use iced::widget::{column, container, image, mouse_area, rich_text, row, span, stack, text, Space};
 use iced::{border, font, mouse, padding, Element, Fill, Font};
 use reader_core::article::{Block, Kind, Span};
@@ -61,7 +61,7 @@ fn rich<'a>(
     let spans: Vec<_> = spans
         .iter()
         .map(|s| {
-            let base = if s.code { Font::MONOSPACE } else { Font::DEFAULT };
+            let base = if s.code { Font::MONOSPACE } else { FONT };
             let font = Font {
                 weight: if s.bold || heading { font::Weight::Bold } else { font::Weight::Normal },
                 style: if s.italic { font::Style::Italic } else { font::Style::Normal },
