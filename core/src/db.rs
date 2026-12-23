@@ -3,6 +3,7 @@ use crate::model::{Feed, Story};
 use crate::mute::{Matcher, Rule};
 use crate::related::{analyze, Doc};
 use crate::now;
+use crate::source::{StateChanges, StoryState};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::collections::HashMap;
@@ -67,6 +68,20 @@ CREATE TABLE IF NOT EXISTS mutes (
     text    TEXT NOT NULL,
     feed_id TEXT
 );
+
+-- Letzte Änderung an gelesen/gemerkt je Artikel, fortlaufend nummeriert. Daraus erfahren andere
+-- Geräte über den Homeserver, was sich seit ihrem letzten Sync geändert hat.
+CREATE TABLE IF NOT EXISTS changes (
+    rev      INTEGER PRIMARY KEY AUTOINCREMENT,
+    story_id TEXT NOT NULL UNIQUE
+);
+CREATE TRIGGER IF NOT EXISTS stories_state AFTER UPDATE OF read, starred ON stories
+WHEN old.read != new.read OR old.starred != new.starred BEGIN
+    INSERT OR REPLACE INTO changes(story_id) VALUES (new.id);
+END;
+CREATE TRIGGER IF NOT EXISTS stories_state_ad AFTER DELETE ON stories BEGIN
+    DELETE FROM changes WHERE story_id = old.id;
+END;
 
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
@@ -527,6 +542,74 @@ impl Db {
         Ok(())
     }
 
+    /// Vom Sync: übernimmt den Status eines anderen Geräts, ohne ihn zurückzumelden. Was hier noch
+    /// auf das Senden wartet, hat Vorrang. `true`, wenn sich etwas geändert hat.
+    pub fn apply_state(&self, s: &StoryState) -> Result<bool> {
+        let Some(local) = self.local_state(&s.id)?.filter(|l| !l.pending) else { return Ok(false) };
+        let mut changed = 0;
+        match s.read {
+            Some(true) if !local.read => {
+                self.mark_read_from_remote(&s.id)?;
+                changed += 1;
+            }
+            Some(false) if local.read => {
+                changed +=
+                    self.conn.execute("UPDATE stories SET read = 0, read_at = NULL WHERE id = ?1", params![s.id])?;
+            }
+            _ => {}
+        }
+        if let Some(starred) = s.starred {
+            changed += self.conn.execute(
+                "UPDATE stories SET starred = ?2 WHERE id = ?1 AND starred != ?2",
+                params![s.id, starred],
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    /// Änderungen an gelesen/gemerkt nach dem Lesezeichen `after`. Ohne gültiges Lesezeichen alles,
+    /// was gelesen oder gemerkt ist.
+    pub fn state_changes(&self, after: Option<i64>) -> Result<StateChanges> {
+        // Die höchste je vergebene Nummer, auch wenn der Artikel dazu schon aufgeräumt ist.
+        let rev: i64 = self.conn.query_row(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'changes'), 0)",
+            [],
+            |r| r.get(0),
+        )?;
+        let changes = match after.filter(|a| (0..=rev).contains(a)) {
+            Some(after) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT s.id, s.read, s.starred FROM changes c JOIN stories s ON s.id = c.story_id
+                     WHERE c.rev > ?1 ORDER BY c.rev",
+                )?;
+                stmt.query_map([after], |r| {
+                    Ok(StoryState { id: r.get(0)?, read: Some(r.get(1)?), starred: Some(r.get(2)?) })
+                })?
+                .collect::<Result<_, _>>()?
+            }
+            None => {
+                let mut stmt =
+                    self.conn.prepare("SELECT id, read, starred FROM stories WHERE read = 1 OR starred = 1")?;
+                stmt.query_map([], |r| {
+                    let known = |on: bool| on.then_some(true);
+                    Ok(StoryState { id: r.get(0)?, read: known(r.get(1)?), starred: known(r.get(2)?) })
+                })?
+                .collect::<Result<_, _>>()?
+            }
+        };
+        Ok(StateChanges { cursor: Some(rev), changes })
+    }
+
+    /// Ungelesene Artikel abonnierter Feeds aus einem Zeitraum, neueste zuerst.
+    pub fn unread_between(&self, from: i64, until: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM stories WHERE read = 0 AND published >= ?1 AND published < ?2
+               AND feed_id IN (SELECT id FROM feeds)
+               AND id NOT IN (SELECT story_id FROM outbox) ORDER BY published DESC",
+        )?;
+        Ok(stmt.query_map([from, until], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
     fn enqueue(&self, id: &str, action: Action) -> Result<()> {
         // Gegenläufige, noch nicht gesendete Aktion verwerfen statt beide zu senden.
         let opposite = match action {
@@ -920,8 +1003,46 @@ mod tests {
     }
 
     #[test]
-    fn filters_by_time() {
+    fn records_state_changes_for_other_devices() {
         let mut db = Db::open_in_memory().unwrap();
+        for id in ["a", "b", "c"] {
+            db.insert_story(&story(id, id, 100), id == "c").unwrap();
+        }
+        let state = |id: &str, read, starred| StoryState { id: id.into(), read, starred };
+        // Erste Abfrage: nur was gelesen oder gemerkt ist, ohne „ungelesen“ zu behaupten.
+        let first = db.state_changes(None).unwrap();
+        assert_eq!((first.cursor, first.changes), (Some(0), vec![state("c", Some(true), None)]));
+        db.set_read("a", true).unwrap();
+        db.set_starred("b", true).unwrap();
+        db.set_read("a", false).unwrap();
+        let next = db.state_changes(first.cursor).unwrap();
+        assert_eq!(next.changes, [state("b", Some(false), Some(true)), state("a", Some(false), Some(false))]);
+        assert!(db.state_changes(next.cursor).unwrap().changes.is_empty());
+        assert_eq!(db.mark_all_read(None, 200).unwrap(), 2);
+        assert_eq!(db.state_changes(next.cursor).unwrap().changes.len(), 2);
+        // Lesezeichen einer früheren Datenbank: von vorn.
+        assert_eq!(db.state_changes(Some(999)).unwrap().changes.len(), 3);
+    }
+
+    #[test]
+    fn local_actions_win_over_other_devices() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_story(&story("a", "a", 100), false).unwrap();
+        db.insert_story(&story("b", "b", 100), true).unwrap();
+        let state = |id: &str, read| StoryState { id: id.into(), read: Some(read), starred: Some(true) };
+        assert!(db.apply_state(&state("a", true)).unwrap() && db.apply_state(&state("b", false)).unwrap());
+        let get = |id| db.story(id).unwrap().unwrap();
+        assert!(get("a").read && get("a").starred && !get("b").read);
+        assert!(db.outbox().unwrap().is_empty(), "nichts zurückmelden");
+        assert!(!db.apply_state(&state("a", true)).unwrap());
+        db.set_read("a", false).unwrap();
+        assert!(!db.apply_state(&state("a", true)).unwrap() && !get("a").read);
+        assert!(!db.apply_state(&state("unbekannt", true)).unwrap());
+    }
+
+    #[test]
+    fn filters_by_time() {
+        let db = Db::open_in_memory().unwrap();
         for (id, at) in [("a", 100), ("b", 200), ("c", 300)] {
             db.insert_story(&story(id, id, at), false).unwrap();
         }

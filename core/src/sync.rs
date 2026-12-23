@@ -6,9 +6,10 @@
 //! 3. Alle Artikel seit dem letzten Sync holen (minus Überlappung) –
 //!    gelesene wie ungelesene, damit Artikel, die das Backend nach ein paar
 //!    Wochen von selbst als gelesen markiert, lokal ungelesen bleiben.
-//! 4. Aufräumen nach den Aufbewahrungsregeln.
-//! 5. Stummgeschaltetes ausblenden.
-//! 6. Doppelte und ähnliche Artikel suchen.
+//! 4. Übernehmen, was andere Geräte an älteren Artikeln geändert haben.
+//! 5. Aufräumen nach den Aufbewahrungsregeln.
+//! 6. Stummgeschaltetes ausblenden.
+//! 7. Doppelte und ähnliche Artikel suchen.
 
 use crate::config::Config;
 use crate::db::{Action, Db};
@@ -26,16 +27,31 @@ pub struct SyncReport {
     pub feeds: usize,
     pub new_stories: usize,
     pub updated_stories: usize,
+    /// Auf anderen Geräten gelesen oder gemerkt.
+    pub changed_states: usize,
     pub removed_stories: usize,
+    /// Warum der Abgleich mit anderen Geräten nicht geklappt hat. Der übrige Sync läuft trotzdem.
+    pub state_error: Option<String>,
 }
 
 impl std::fmt::Display for SyncReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "über {}: {} Feeds, {} neue Artikel, {} aktualisiert, {} Aktionen gesendet, {} aufgeräumt",
-            self.source, self.feeds, self.new_stories, self.updated_stories, self.pushed, self.removed_stories
-        )
+            "über {}: {} Feeds, {} neue Artikel, {} aktualisiert, {} von anderen Geräten, {} Aktionen gesendet, \
+             {} aufgeräumt",
+            self.source,
+            self.feeds,
+            self.new_stories,
+            self.updated_stories,
+            self.changed_states,
+            self.pushed,
+            self.removed_stories
+        )?;
+        match &self.state_error {
+            Some(e) => write!(f, " – Abgleich mit anderen Geräten fehlgeschlagen: {e}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -81,6 +97,22 @@ pub fn sync(db: &mut Db, src: &mut dyn FeedSource, cfg: &Config) -> Result<SyncR
         }
     }
 
+    // Näher an der Grenze ist unklar, ob ein Mensch oder das Backend den Artikel gelesen hat.
+    let unread = db.unread_between(auto_read_before.saturating_add(DAY), since)?;
+    let cursor_key = format!("state_cursor_{}", src.name());
+    let cursor = db.get_kv(&cursor_key)?.and_then(|v| v.parse().ok());
+    match src.fetch_state_changes(cursor, &unread) {
+        Ok(states) => {
+            for s in &states.changes {
+                report.changed_states += usize::from(db.apply_state(s)?);
+            }
+            if let Some(cursor) = states.cursor {
+                db.set_kv(&cursor_key, &cursor.to_string())?;
+            }
+        }
+        Err(e) => report.state_error = Some(format!("{e:#}")),
+    }
+
     report.removed_stories = db.cleanup(&cfg.retention).context("Aufräumen")?;
     db.apply_mutes().context("Stummschalten")?;
     db.update_relations().context("Doppelte und ähnliche Artikel suchen")?;
@@ -117,10 +149,13 @@ fn push_outbox(db: &Db, src: &mut dyn FeedSource) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::model::{Feed, Story};
+    use crate::source::{StateChanges, StoryState};
 
     struct Fake {
         stories: Vec<Story>,
         marked: Vec<String>,
+        /// Lokal ungelesene Artikel, nach denen der Sync gefragt hat.
+        asked: Vec<String>,
     }
 
     impl FeedSource for Fake {
@@ -138,6 +173,11 @@ mod tests {
         }
         fn fetch_stories_since(&mut self, _: &[String], since: i64) -> Result<Vec<Story>> {
             Ok(self.stories.iter().filter(|s| s.published >= since).cloned().collect())
+        }
+        fn fetch_state_changes(&mut self, _: Option<i64>, unread: &[String]) -> Result<StateChanges> {
+            self.asked = unread.to_vec();
+            let read = |id: &String| StoryState { id: id.clone(), read: Some(true), starred: None };
+            Ok(StateChanges { cursor: None, changes: unread.iter().map(read).collect() })
         }
         fn mark_read(&mut self, ids: &[String]) -> Result<()> {
             self.marked.extend_from_slice(ids);
@@ -176,6 +216,7 @@ mod tests {
         let mut src = Fake {
             stories: vec![story("old-auto", 20, true), story("fresh-read", 1, true), story("new", 0, false)],
             marked: vec![],
+            asked: vec![],
         };
         let r = sync(&mut db, &mut src, &cfg).unwrap();
         assert_eq!(r.new_stories, 3);
@@ -187,5 +228,21 @@ mod tests {
         let r = sync(&mut db, &mut src, &cfg).unwrap();
         assert_eq!(r.pushed, 1);
         assert_eq!(src.marked, vec!["new".to_string()]);
+    }
+
+    #[test]
+    fn reads_of_older_stories_arrive_from_other_devices() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.sync.initial_days = 30;
+        let stories = vec![story("alt", 20, false), story("mittel", 5, false), story("neu", 0, false)];
+        let mut src = Fake { stories, marked: vec![], asked: vec![] };
+        sync(&mut db, &mut src, &cfg).unwrap();
+        assert!(src.asked.is_empty(), "beim ersten Sync kommt der Status mit den Artikeln");
+        let r = sync(&mut db, &mut src, &cfg).unwrap();
+        // „neu“ liefert der normale Abruf, bei „alt“ sagt „gelesen“ nichts mehr aus.
+        assert_eq!((src.asked.join(","), r.changed_states), ("mittel".to_string(), 1));
+        assert!(db.story("mittel").unwrap().unwrap().read && !db.story("alt").unwrap().unwrap().read);
+        assert!(db.outbox().unwrap().is_empty());
     }
 }

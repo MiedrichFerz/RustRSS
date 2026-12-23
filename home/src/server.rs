@@ -4,6 +4,7 @@
 //!   GET  /api/health
 //!   GET  /api/feeds
 //!   GET  /api/stories?since=<unix>
+//!   GET  /api/changes?after=<nr> gelesen/gemerkt seit dem Lesezeichen, ohne `after` alles
 //!   POST /api/actions   [{"id": "...", "action": "read|unread|star|unstar"}]
 //!
 //! Aktionen der Clients landen in der Outbox des Servers und gehen beim
@@ -114,16 +115,17 @@ fn handle(db: &Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -> Re
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
 
+    let number = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name)).and_then(|v| v.parse::<i64>().ok());
+
     let result: Result<(u16, String)> = match (req.method(), path) {
         (Method::Get, "/api/health") => Ok((200, r#"{"ok":true}"#.into())),
         (Method::Get, "/api/feeds") => db.feeds().and_then(|f| Ok((200, serde_json::to_string(&f)?))),
         (Method::Get, "/api/stories") => {
-            let since = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("since="))
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
+            let since = number("since=").unwrap_or(0);
             db.stories_published_since(since).and_then(|s| Ok((200, serde_json::to_string(&s)?)))
+        }
+        (Method::Get, "/api/changes") => {
+            db.state_changes(number("after=")).and_then(|c| Ok((200, serde_json::to_string(&c)?)))
         }
         (Method::Post, "/api/actions") => {
             let mut body = String::new();

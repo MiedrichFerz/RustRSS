@@ -73,6 +73,28 @@ fn desktop_syncs_through_homeserver_and_falls_back() {
     assert!(server_db.story("alt").unwrap().unwrap().starred);
     assert_eq!(server_db.outbox().unwrap().len(), 2, "Server leitet an NewsBlur weiter");
 
+    // --- Zweites Gerät ---
+    let mut laptop = Db::open_in_memory().unwrap();
+    let mut src2 = reader_home::connect(&desk_cfg, &laptop).unwrap();
+    sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
+    let state = |db: &Db, id: &str| db.story(id).unwrap().map(|s| (s.read, s.starred)).unwrap();
+    assert_eq!((state(&laptop, "neu"), state(&laptop, "alt")), ((true, false), (false, true)));
+
+    // „alt“ ist 20 Tage alt, der normale Abruf liefert ihn nicht mehr. Der Status kommt trotzdem an,
+    // auch „wieder ungelesen“ und „nicht mehr gemerkt“.
+    laptop.set_read("alt", true).unwrap();
+    sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
+    let r = sync(&mut desk, src.as_mut(), &desk_cfg).unwrap();
+    assert_eq!((r.changed_states, state(&desk, "alt"), r.state_error), (1, (true, true), None));
+    desk.set_read("alt", false).unwrap();
+    desk.set_starred("alt", false).unwrap();
+    sync(&mut desk, src.as_mut(), &desk_cfg).unwrap();
+    sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
+    assert_eq!(state(&laptop, "alt"), (false, false));
+    assert!(laptop.outbox().unwrap().is_empty() && desk.outbox().unwrap().is_empty());
+    let r = sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
+    assert_eq!(r.changed_states, 0, "Ruhe, wenn sich nichts ändert");
+
     // Falscher Token wird abgelehnt.
     let mut bad = desk_cfg.clone();
     bad.homeserver.as_mut().unwrap().token = "falsch".into();

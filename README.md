@@ -44,6 +44,11 @@ Einmalig die Apple-Entwicklerwerkzeuge (`xcode-select --install`) und Rust
 ```
 cargo run --release -p reader-gui
 ```
+Mit eigenem Icon im Dock startet sie als App-Paket, ein nacktes `cargo run` zeigt nur das Standardsymbol:
+```
+./mac-app.sh        # baut target/RSS-Reader.app, danach in den Ordner „Programme“ ziehen
+```
+
 Login, Config und Cache liegen außerhalb des Repos und werden nicht mit
 übertragen. Auf jedem Gerät also einmal bei NewsBlur anmelden.
 
@@ -121,6 +126,10 @@ Den Block wie in Schritt 5 in die `config.toml` des Desktops eintragen.
   Server, der es an NewsBlur weitergibt.
 - Homeserver aus → Rückfall auf NewsBlur direkt, falls auf dem Desktop
   angemeldet. Sonst liest du einfach aus dem lokalen Cache weiter.
+- „Gelesen“ und „gemerkt“ gleichen sich zwischen allen Geräten ab, egal wie alt der Artikel ist, auch wenn du etwas
+  wieder auf ungelesen setzt. Dafür muss auf dem Server und den Geräten die aktuelle Version laufen.
+- Ohne Homeserver geht der Abgleich über NewsBlur und deckt knapp die letzten 14 Tage ab. Danach markiert NewsBlur
+  von selbst alles als gelesen. „Wieder ungelesen“ und „nicht mehr gemerkt“ kommen dort nur bei neuen Artikeln an.
 - Ist der Server mal ein paar Tage aus, holt er beim nächsten Start nach, was
   NewsBlur noch anbietet.
 
@@ -237,8 +246,7 @@ snooze_days = 3
 - [ ] LXC auf Proxmox vorbereiten (`nesting`, `keyctl`, feste IP)
 - [x] Docker-Image bauen und starten (auf einem Mac mit ARM getestet: 166 MB groß, rund 10 MB Arbeitsspeicher)
 - [ ] Docker-Image auf dem LXC bauen und starten
-- [ ] „Gelesen“ zwischen Geräten abgleichen: Ein Sync fragt nur Artikel der letzten 24 Stunden erneut ab
-  (`overlap_hours`). Wer einen älteren Artikel auf dem PC liest, sieht ihn auf dem Mac weiter als ungelesen.
+- [x] „Gelesen“ zwischen Geräten auch bei älteren Artikeln abgleichen
 - [ ] Auf dem Server bei NewsBlur anmelden und den ersten Sync abwarten
 - [ ] Token auf Windows-PC und Mac eintragen
 - [ ] Prüfen: Artikel kommen an, „gelesen“ und „gemerkt“ landen bei NewsBlur

@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use reader_core::config::HomeServer;
-use reader_core::{Feed, FeedSource, Story};
+use reader_core::{Feed, FeedSource, StateChanges, Story};
 use reqwest::blocking::{Client, RequestBuilder};
 use std::time::Duration;
 
@@ -61,6 +61,19 @@ impl FeedSource for HomeClient {
     fn fetch_stories_since(&mut self, _feed_ids: &[String], since: i64) -> Result<Vec<Story>> {
         let rb = self.http.get(format!("{}/api/stories", self.base)).query(&[("since", since)]);
         Ok(self.req(rb)?.json()?)
+    }
+
+    fn fetch_state_changes(&mut self, cursor: Option<i64>, _unread: &[String]) -> Result<StateChanges> {
+        let mut rb = self.http.get(format!("{}/api/changes", self.base));
+        if let Some(cursor) = cursor {
+            rb = rb.query(&[("after", cursor)]);
+        }
+        let resp = rb.bearer_auth(&self.token).send()?;
+        // Ein älterer Homeserver kennt die Abfrage noch nicht.
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(StateChanges::default());
+        }
+        Ok(resp.error_for_status()?.json()?)
     }
 
     fn mark_read(&mut self, story_ids: &[String]) -> Result<()> {

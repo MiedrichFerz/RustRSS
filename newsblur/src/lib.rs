@@ -5,10 +5,11 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use reader_core::text::decode_entities;
-use reader_core::{Feed, FeedSource, Story};
+use reader_core::{Feed, FeedSource, StateChanges, Story, StoryState};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::StatusCode;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::time::Duration;
 
 const BASE: &str = "https://www.newsblur.com";
@@ -16,9 +17,16 @@ const COOKIE: &str = "newsblur_sessionid";
 /// Sicherheitsgrenze beim Rückwärtsblättern (je Seite ca. 6–12 Artikel pro Feed-Mix).
 const MAX_PAGES: u32 = 100;
 
+/// So viele Artikel nimmt NewsBlur je Abfrage nach Kennung an.
+const HASHES_PER_REQUEST: usize = 100;
+/// Höchstens so viele fragt ein Sync einzeln nach.
+const MAX_CHECKS: usize = 500;
+
 pub struct NewsBlur {
     http: Client,
     session: String,
+    /// Pausierte Feeds, für sie meldet NewsBlur nichts Ungelesenes.
+    inactive: HashSet<String>,
 }
 
 fn client() -> Result<Client> {
@@ -50,7 +58,7 @@ impl NewsBlur {
     }
 
     pub fn with_session(session: String) -> Result<Self> {
-        Ok(Self { http: client()?, session })
+        Ok(Self { http: client()?, session, inactive: HashSet::new() })
     }
 
     fn auth(&self, rb: RequestBuilder) -> RequestBuilder {
@@ -110,6 +118,7 @@ impl FeedSource for NewsBlur {
                 .get(format!("{BASE}/reader/feeds"))
                 .query(&[("flat", "true"), ("update_counts", "false"), ("include_favicons", "true")])
         })?;
+        self.inactive = parse_inactive(&body);
         Ok(parse_feeds(&body))
     }
 
@@ -135,6 +144,28 @@ impl FeedSource for NewsBlur {
             std::thread::sleep(Duration::from_millis(300));
         }
         Ok(out)
+    }
+
+    fn fetch_state_changes(&mut self, _cursor: Option<i64>, unread: &[String]) -> Result<StateChanges> {
+        let mut changes = Vec::new();
+        if !unread.is_empty() {
+            let body = self.send(|| self.http.get(format!("{BASE}/reader/unread_story_hashes")))?;
+            let missing = missing_hashes(unread, &parse_unread(&body)?, &self.inactive);
+            // Bei vollen Feeds löscht NewsBlur alte Artikel. Auch die fehlen in der Liste, gelesen hat
+            // sie aber niemand. Deshalb zählt nur, was NewsBlur noch kennt.
+            for chunk in missing[..missing.len().min(MAX_CHECKS)].chunks(HASHES_PER_REQUEST) {
+                let mut q: Vec<(&str, &str)> = chunk.iter().map(|h| ("h", h.as_str())).collect();
+                q.extend([("include_hidden", "true"), ("include_story_content", "false")]);
+                let body = self.send(|| self.http.get(format!("{BASE}/reader/river_stories")).query(&q))?;
+                let known: HashSet<String> = parse_stories(&body).into_iter().map(|s| s.id).collect();
+                let read = chunk.iter().filter(|h| known.contains(*h));
+                changes.extend(read.map(|h| StoryState { id: h.clone(), read: Some(true), starred: None }));
+            }
+        }
+        let body = self.send(|| self.http.get(format!("{BASE}/reader/starred_story_hashes")))?;
+        let starred = body["starred_story_hashes"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        changes.extend(starred.map(|h| StoryState { id: h.into(), read: None, starred: Some(true) }));
+        Ok(StateChanges { cursor: None, changes })
     }
 
     fn mark_read(&mut self, story_ids: &[String]) -> Result<()> {
@@ -203,6 +234,26 @@ fn parse_feeds(body: &Value) -> Vec<Feed> {
     feeds
 }
 
+fn parse_inactive(body: &Value) -> HashSet<String> {
+    let feeds = body["feeds"].as_object().into_iter().flatten();
+    feeds
+        .filter(|(_, f)| f["active"].as_bool() == Some(false))
+        .map(|(key, f)| as_id(&f["id"]).unwrap_or_else(|| key.clone()))
+        .collect()
+}
+
+/// Kennungen aller ungelesenen Artikel. Fehlt die Liste, ist das ein Fehler und nicht „alles gelesen“.
+fn parse_unread(body: &Value) -> Result<HashSet<String>> {
+    let feeds = body["unread_feed_story_hashes"].as_object().context("NewsBlur liefert keine Ungelesen-Liste")?;
+    Ok(feeds.values().filter_map(Value::as_array).flatten().filter_map(Value::as_str).map(String::from).collect())
+}
+
+/// Lokal ungelesene Artikel, die NewsBlur nicht als ungelesen führt. Die Kennung beginnt mit der Feed-ID.
+fn missing_hashes(local: &[String], unread: &HashSet<String>, inactive: &HashSet<String>) -> Vec<String> {
+    let active = |h: &str| h.split_once(':').is_some_and(|(feed, _)| !inactive.contains(feed));
+    local.iter().filter(|h| !unread.contains(*h) && active(h)).cloned().collect()
+}
+
 /// NewsBlur-Logik: positive Treffer bei Titel/Autor/Tags gewinnen,
 /// dann negative; sonst entscheidet die Bewertung des Feeds.
 fn score(intel: &Value) -> i32 {
@@ -264,6 +315,19 @@ mod tests {
         assert_eq!(feeds[0].title, "Heise");
         assert_eq!(feeds[0].folder, "");
         assert_eq!(feeds[1].folder, "Tech");
+    }
+
+    #[test]
+    fn finds_stories_read_elsewhere() {
+        let body = json!({"feeds": {"1": {"id": 1, "active": true}, "2": {"id": 2, "active": false}, "3": {"id": 3}}});
+        let inactive = parse_inactive(&body);
+        assert_eq!(inactive, HashSet::from(["2".to_string()]));
+        let unread = parse_unread(&json!({"unread_feed_story_hashes": {"1": ["1:a", "1:b"]}})).unwrap();
+        let local = ["1:a", "1:gelesen", "2:pausiert", "3:auch"].map(String::from);
+        assert_eq!(missing_hashes(&local, &unread, &inactive), ["1:gelesen", "3:auch"]);
+        // Alles gelesen ist erlaubt, eine fehlende Liste nicht.
+        assert!(parse_unread(&json!({"unread_feed_story_hashes": {}})).unwrap().is_empty());
+        assert!(parse_unread(&json!({"code": -1})).is_err());
     }
 
     #[test]

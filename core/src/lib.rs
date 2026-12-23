@@ -19,7 +19,7 @@ pub mod text;
 pub use config::Config;
 pub use db::{Db, Sort, DEFAULT_LIMIT, StoryFilter};
 pub use model::{Feed, Story};
-pub use source::FeedSource;
+pub use source::{FeedSource, StateChanges, StoryState};
 
 /// Aktuelle Zeit als Unix-Sekunden.
 pub fn now() -> i64 {

@@ -1,6 +1,22 @@
 use crate::model::{Feed, Story};
 use anyhow::Result;
 
+/// Gelesen- und Gemerkt-Status eines Artikels beim Backend, `None` = unbekannt.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StoryState {
+    pub id: String,
+    pub read: Option<bool>,
+    pub starred: Option<bool>,
+}
+
+/// Was sich auf anderen Geräten geändert hat.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StateChanges {
+    /// Lesezeichen für die nächste Abfrage, `None` = das Backend kennt keins.
+    pub cursor: Option<i64>,
+    pub changes: Vec<StoryState>,
+}
+
 /// Ein Backend, aus dem Feeds und Artikel kommen (NewsBlur, später
 /// Google-Reader-API, direktes RSS, der eigene Homeserver …).
 ///
@@ -23,6 +39,14 @@ pub trait FeedSource {
     /// Alle Artikel (gelesen und ungelesen) der angegebenen Feeds, die seit
     /// `since` erschienen sind, neueste zuerst.
     fn fetch_stories_since(&mut self, feed_ids: &[String], since: i64) -> Result<Vec<Story>>;
+
+    /// Auf anderen Geräten Gelesenes und Gemerktes, egal wie alt der Artikel ist.
+    ///
+    /// `cursor` stammt von der letzten Abfrage bei diesem Backend. `unread` sind lokal ungelesene
+    /// Artikel, die `fetch_stories_since` nicht mehr liefert, für Backends ohne Änderungsliste.
+    fn fetch_state_changes(&mut self, _cursor: Option<i64>, _unread: &[String]) -> Result<StateChanges> {
+        Ok(StateChanges::default())
+    }
 
     fn mark_read(&mut self, story_ids: &[String]) -> Result<()>;
     fn mark_unread(&mut self, story_id: &str) -> Result<()>;
