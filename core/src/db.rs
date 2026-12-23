@@ -39,13 +39,6 @@ CREATE TABLE IF NOT EXISTS stories (
 CREATE INDEX IF NOT EXISTS stories_feed ON stories(feed_id, published);
 CREATE INDEX IF NOT EXISTS stories_unread ON stories(read, published);
 
--- Volltextsuche (SQLite FTS5), synchron gehalten per Trigger (siehe TRIGGERS).
-CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts USING fts5(
-    title, author, tags, content,
-    content = 'stories', content_rowid = 'rowid',
-    tokenize = 'unicode61 remove_diacritics 2'
-);
-
 -- Lokale Aktionen, die noch ans Backend gemeldet werden müssen.
 CREATE TABLE IF NOT EXISTS outbox (
     id         INTEGER PRIMARY KEY,
@@ -89,8 +82,20 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 "#;
 
-/// Durchsuchbar ist der nachgeladene Volltext, sonst der Inhalt aus dem Feed.
-const TRIGGERS: &str = r#"
+/// Volltextsuche (SQLite FTS5), synchron gehalten per Trigger.
+/// Durchsuchbar ist der nachgeladene Volltext, sonst der Inhalt aus dem Feed. Prüfung und Neuaufbau
+/// lesen aus `stories_search`, deshalb muss die Ansicht dasselbe liefern, was die Trigger eintragen.
+const SEARCH: &str = r#"
+DROP TABLE IF EXISTS stories_fts;
+DROP VIEW IF EXISTS stories_search;
+CREATE VIEW stories_search AS
+    SELECT rowid AS story_rowid, title, author, tags, COALESCE(full_text, content) AS content FROM stories;
+CREATE VIRTUAL TABLE stories_fts USING fts5(
+    title, author, tags, content,
+    content = 'stories_search', content_rowid = 'story_rowid',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+INSERT INTO stories_fts(stories_fts) VALUES ('rebuild');
 DROP TRIGGER IF EXISTS stories_ai;
 CREATE TRIGGER stories_ai AFTER INSERT ON stories BEGIN
     INSERT INTO stories_fts(rowid, title, author, tags, content)
@@ -881,9 +886,16 @@ fn migrate(conn: &Connection) -> Result<()> {
         |r| r.get(0),
     )?;
     if !has_full_text {
-        conn.execute_batch(&format!(
-            "BEGIN IMMEDIATE; ALTER TABLE stories ADD COLUMN full_text TEXT; {TRIGGERS} COMMIT;"
-        ))?;
+        conn.execute_batch("ALTER TABLE stories ADD COLUMN full_text TEXT")?;
+    }
+    // Früher las der Index direkt aus `stories` und kannte beim Neuaufbau keine Volltexte.
+    let has_search: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'stories_fts' AND sql LIKE '%stories_search%'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_search {
+        conn.execute_batch(&format!("BEGIN IMMEDIATE; {SEARCH} COMMIT;"))?;
     }
     let has_muted: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM pragma_table_info('stories') WHERE name = 'muted'",
@@ -1000,6 +1012,49 @@ mod tests {
         db.update_story_content(&Story { content: "Neufassung".into(), ..s }, false).unwrap();
         assert_eq!(db.full_text("1").unwrap(), None);
         assert_eq!((hits("lithiumschwefel"), hits("neufassung")), (0, 1));
+    }
+
+    #[test]
+    fn check_and_repair_know_full_texts() {
+        let db = Db::open_in_memory().unwrap();
+        let ok = |db: &Db| assert_eq!(db.check().unwrap(), ["Datenbank: ok", "Suchindex: ok"]);
+        let hits = |db: &Db, q: &str| db.stories(&StoryFilter { query: q.into(), ..Default::default() }).unwrap().len();
+        db.insert_story(&Story { content: "Kurzfassung".into(), ..story("1", "Akku", now()) }, false).unwrap();
+        db.set_full_text("1", "<p>Lithiumschwefel</p>").unwrap();
+        ok(&db);
+        db.rebuild_search_index().unwrap();
+        ok(&db);
+        assert_eq!((hits(&db, "lithiumschwefel"), hits(&db, "kurzfassung")), (1, 0));
+        db.set_full_text("1", "<p>Natrium</p>").unwrap();
+        assert_eq!((hits(&db, "lithiumschwefel"), hits(&db, "natrium")), (0, 1));
+        // Eine kaputte Suche muss die Prüfung weiterhin melden.
+        db.conn.execute("INSERT INTO stories_fts(rowid, title) VALUES (99, 'verwaist')", []).unwrap();
+        assert!(db.check().unwrap()[1].contains("FEHLER"));
+        db.rebuild_search_index().unwrap();
+        ok(&db);
+        db.conn.execute("DELETE FROM stories", []).unwrap();
+        ok(&db);
+    }
+
+    #[test]
+    fn old_search_index_is_converted() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_story(&story("1", "Akku", now()), false).unwrap();
+        db.conn
+            .execute_batch(
+                "DROP TABLE stories_fts; DROP VIEW stories_search;
+                 CREATE VIRTUAL TABLE stories_fts USING fts5(
+                     title, author, tags, content, content = 'stories', content_rowid = 'rowid',
+                     tokenize = 'unicode61 remove_diacritics 2');
+                 INSERT INTO stories_fts(stories_fts) VALUES ('rebuild');",
+            )
+            .unwrap();
+        db.set_full_text("1", "<p>Lithiumschwefel</p>").unwrap();
+        assert!(db.check().unwrap()[1].contains("FEHLER"), "der alte Fehlalarm");
+        migrate(&db.conn).unwrap();
+        assert_eq!(db.check().unwrap()[1], "Suchindex: ok");
+        let f = StoryFilter { query: "lithiumschwefel".into(), ..Default::default() };
+        assert_eq!(db.stories(&f).unwrap().len(), 1);
     }
 
     #[test]
