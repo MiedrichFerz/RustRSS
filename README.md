@@ -220,7 +220,9 @@ Artikel die Regel trifft. Verwalten lassen sich die Regeln dort oder über die E
 - Ein Wort trifft auch längere Wörter, die damit anfangen („Auto“ → „Autos“). Bis drei Zeichen zählt nur das ganze
   Wort („KI“ trifft „KI-Modell“, aber nicht „Kino“).
 - Stummgeschaltetes verschwindet nur aus den Listen und bleibt ungelesen. Ohne die Regel ist es wieder da.
-- Gemerkte Artikel bleiben sichtbar. Die Regeln gelten bisher nur auf dem Gerät, auf dem sie angelegt wurden.
+- Gemerkte Artikel bleiben sichtbar.
+- Mit Homeserver gelten die Regeln auf allen Geräten, jeweils nach dem nächsten Sync. Hatten mehrere Geräte schon
+  Regeln, werden sie zusammengelegt. Gelöschte Regeln verschwinden überall. Ohne Homeserver gelten sie je Gerät.
 
 ## Cache und Aufbewahrung
 Der lokale Cache entscheidet über „gelesen“. Artikel, die NewsBlur nach ~14 Tagen

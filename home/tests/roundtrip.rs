@@ -105,6 +105,19 @@ fn desktop_syncs_through_homeserver_and_falls_back() {
     assert!(desk.story("uralt").unwrap().is_none(), "würde gleich wieder aufgeräumt");
     assert_eq!(sync(&mut desk, src.as_mut(), &desk_cfg).unwrap().new_stories, 0);
 
+    // Stummgeschaltete Wörter gelten auf allen Geräten, gelöschte Regeln verschwinden überall.
+    let words = |db: &Db| db.mutes().unwrap().into_iter().map(|(r, _)| r.text).collect::<Vec<_>>();
+    desk.add_mute("Artikel", Some("1")).unwrap();
+    sync(&mut desk, src.as_mut(), &desk_cfg).unwrap();
+    let r = sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
+    assert_eq!((r.changed_mutes, r.state_error, words(&laptop)), (1, None, vec!["Artikel".to_string()]));
+    assert_eq!(laptop.feeds_with_unread(true).unwrap()[0].1, 0, "gleich angewendet");
+    let rule = laptop.mutes().unwrap()[0].0.id;
+    laptop.remove_mute(rule).unwrap();
+    sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
+    sync(&mut desk, src.as_mut(), &desk_cfg).unwrap();
+    assert!(words(&desk).is_empty() && words(&server_db).is_empty());
+
     // Falscher Token wird abgelehnt.
     let mut bad = desk_cfg.clone();
     bad.homeserver.as_mut().unwrap().token = "falsch".into();

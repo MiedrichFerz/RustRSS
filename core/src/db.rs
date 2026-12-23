@@ -1,6 +1,6 @@
 use crate::config::Retention;
 use crate::model::{Feed, Story};
-use crate::mute::{Matcher, Rule};
+use crate::mute::{Matcher, Mute, MuteSync, Rule, SharedMutes};
 use crate::related::{analyze, Doc};
 use crate::now;
 use crate::source::{StateChanges, StoryState};
@@ -114,6 +114,9 @@ CREATE TRIGGER stories_au AFTER UPDATE OF title, author, tags, content, full_tex
     VALUES (new.rowid, new.title, new.author, new.tags, COALESCE(new.full_text, new.content));
 END;
 "#;
+
+/// Stummschalt-Regeln nach dem letzten Abgleich mit dem Homeserver.
+const MUTES_BASE: &str = "mutes_synced";
 
 /// So viele Artikel zeigt eine Liste höchstens, wenn nichts anderes verlangt ist.
 pub const DEFAULT_LIMIT: u32 = 500;
@@ -732,6 +735,63 @@ impl Db {
         self.apply_mutes()
     }
 
+    fn mute_list(&self) -> Result<Vec<Mute>> {
+        let mut stmt = self.conn.prepare("SELECT text, feed_id FROM mutes ORDER BY id")?;
+        Ok(stmt.query_map([], |r| Ok(Mute { text: r.get(0)?, feed_id: r.get(1)? }))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Ergänzt und löscht Regeln in einem Schritt und gibt zurück, wie viele sich geändert haben.
+    fn change_mutes<'a>(
+        &mut self,
+        add: impl Iterator<Item = &'a Mute>,
+        remove: impl Iterator<Item = &'a Mute>,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for m in remove {
+            n += tx.execute(
+                "DELETE FROM mutes WHERE text = ?1 COLLATE NOCASE AND feed_id IS ?2",
+                params![m.text, m.feed_id],
+            )?;
+        }
+        for m in add.filter(|m| Matcher::new(&m.text, None).is_some()) {
+            n += tx.execute(
+                "INSERT INTO mutes(text, feed_id) SELECT ?1, ?2
+                 WHERE NOT EXISTS (SELECT 1 FROM mutes WHERE text = ?1 COLLATE NOCASE AND feed_id IS ?2)",
+                params![m.text.trim(), m.feed_id],
+            )?;
+        }
+        tx.commit()?;
+        if n > 0 {
+            self.apply_mutes()?;
+        }
+        Ok(n)
+    }
+
+    /// Gerät: eigene Regeln und der Stand nach dem letzten Abgleich.
+    pub fn mutes_to_sync(&self) -> Result<MuteSync> {
+        let base = self.get_kv(MUTES_BASE)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        Ok(MuteSync { base, rules: self.mute_list()? })
+    }
+
+    /// Gerät: übernimmt den gemeinsamen Stand. Was seit `sent` hier geändert wurde, bleibt für den
+    /// nächsten Abgleich stehen.
+    pub fn adopt_mutes(&mut self, sent: &MuteSync, shared: &SharedMutes) -> Result<usize> {
+        let add = shared.rules.iter().filter(|m| !m.is_in(&sent.rules));
+        let n = self.change_mutes(add, sent.rules.iter().filter(|m| !m.is_in(&shared.rules)))?;
+        self.set_kv(MUTES_BASE, &serde_json::to_string(shared)?)?;
+        Ok(n)
+    }
+
+    /// Server: arbeitet die Änderungen eines Geräts ein und gibt den gemeinsamen Stand zurück.
+    /// `store` ist die Kennung dieser Datenbank.
+    pub fn merge_mutes(&mut self, store: &str, device: &MuteSync) -> Result<SharedMutes> {
+        let base: &[Mute] = if device.base.store == store { &device.base.rules } else { &[] };
+        let add = device.rules.iter().filter(|m| !m.is_in(base));
+        self.change_mutes(add, base.iter().filter(|m| !m.is_in(&device.rules)))?;
+        Ok(SharedMutes { store: store.into(), rules: self.mute_list()? })
+    }
+
     /// Wendet die Regeln auf alle Artikel an, nach Änderungen und nach jedem Sync.
     /// Der Gelesen-Status bleibt unberührt, so lässt sich jede Regel folgenlos zurücknehmen.
     pub fn apply_mutes(&mut self) -> Result<()> {
@@ -1141,6 +1201,52 @@ mod tests {
         db.remove_mute(rules[0].0.id).unwrap();
         assert_eq!(ids(&db, false).len(), 3);
         assert!(!db.story("ad").unwrap().unwrap().read);
+    }
+
+    #[test]
+    fn mutes_are_merged_between_devices() {
+        let mut server = Db::open_in_memory().unwrap();
+        let (mut mac, mut pc) = (Db::open_in_memory().unwrap(), Db::open_in_memory().unwrap());
+        let sync = |device: &mut Db, server: &mut Db, store: &str| {
+            let sent = device.mutes_to_sync().unwrap();
+            let shared = server.merge_mutes(store, &sent).unwrap();
+            device.adopt_mutes(&sent, &shared).unwrap()
+        };
+        let texts = |db: &Db| {
+            let mut t: Vec<String> = db.mute_list().unwrap().into_iter().map(|m| m.text).collect();
+            t.sort();
+            t.join(",")
+        };
+        let remove = |db: &mut Db, text: &str| {
+            let id = db.mutes().unwrap().into_iter().find(|(r, _)| r.text == text).unwrap().0.id;
+            db.remove_mute(id).unwrap();
+        };
+        // Beide hatten schon Regeln: zusammenlegen, ohne Doppelte.
+        mac.add_mute("Anzeige:", None).unwrap();
+        mac.add_mute("Lego", Some("1")).unwrap();
+        pc.add_mute("anzeige:", None).unwrap();
+        pc.add_mute("Fußball", None).unwrap();
+        assert_eq!(sync(&mut mac, &mut server, "s1"), 0);
+        assert_eq!(sync(&mut pc, &mut server, "s1"), 1);
+        assert_eq!(sync(&mut mac, &mut server, "s1"), 1);
+        assert_eq!((texts(&mac), texts(&pc)), ("Anzeige:,Fußball,Lego".into(), "Fußball,Lego,anzeige:".into()));
+        assert_eq!((sync(&mut mac, &mut server, "s1"), sync(&mut pc, &mut server, "s1")), (0, 0));
+        // Gelöscht bleibt gelöscht, auch wenn das andere Gerät die Regel noch hat.
+        remove(&mut pc, "anzeige:");
+        sync(&mut pc, &mut server, "s1");
+        assert_eq!((sync(&mut mac, &mut server, "s1"), texts(&mac)), (1, "Fußball,Lego".into()));
+        // Während des Abgleichs geändert: geht nicht verloren.
+        let sent = mac.mutes_to_sync().unwrap();
+        mac.add_mute("Neu", None).unwrap();
+        remove(&mut mac, "Lego");
+        let shared = server.merge_mutes("s1", &sent).unwrap();
+        mac.adopt_mutes(&sent, &shared).unwrap();
+        assert_eq!(texts(&mac), "Fußball,Neu");
+        sync(&mut mac, &mut server, "s1");
+        assert_eq!(texts(&server), "Fußball,Neu");
+        // Neu eingerichteter Server: Die Geräte füllen ihn wieder auf.
+        let mut fresh = Db::open_in_memory().unwrap();
+        assert_eq!((sync(&mut mac, &mut fresh, "s2"), texts(&fresh)), (0, "Fußball,Neu".into()));
     }
 
     #[test]

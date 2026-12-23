@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use reader_core::config::HomeServer;
+use reader_core::mute::{MuteSync, SharedMutes};
 use reader_core::{Feed, FeedSource, StateChanges, Story};
 use reqwest::blocking::{Client, RequestBuilder};
 use std::collections::HashSet;
@@ -92,6 +93,16 @@ impl FeedSource for HomeClient {
             return Ok(StateChanges::default());
         }
         Ok(resp.error_for_status()?.json()?)
+    }
+
+    fn sync_mutes(&mut self, local: &MuteSync) -> Result<Option<SharedMutes>> {
+        let rb = self.http.post(format!("{}/api/mutes", self.base)).json(local);
+        let resp = rb.bearer_auth(&self.token).send()?;
+        // Ein älterer Homeserver kennt den Abgleich noch nicht.
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(resp.error_for_status()?.json()?))
     }
 
     fn mark_read(&mut self, story_ids: &[String]) -> Result<()> {

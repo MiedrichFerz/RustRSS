@@ -30,6 +30,8 @@ pub struct SyncReport {
     /// Auf anderen Geräten gelesen oder gemerkt.
     pub changed_states: usize,
     pub removed_stories: usize,
+    /// Von anderen Geräten übernommene oder dort gelöschte Stummschalt-Regeln.
+    pub changed_mutes: usize,
     /// Warum der Abgleich mit anderen Geräten nicht geklappt hat. Der übrige Sync läuft trotzdem.
     pub state_error: Option<String>,
 }
@@ -48,6 +50,9 @@ impl std::fmt::Display for SyncReport {
             self.pushed,
             self.removed_stories
         )?;
+        if self.changed_mutes > 0 {
+            write!(f, ", {} Regeln zum Stummschalten abgeglichen", self.changed_mutes)?;
+        }
         match &self.state_error {
             Some(e) => write!(f, " – Abgleich mit anderen Geräten fehlgeschlagen: {e}"),
             None => Ok(()),
@@ -124,6 +129,13 @@ pub fn sync(db: &mut Db, src: &mut dyn FeedSource, cfg: &Config) -> Result<SyncR
                 db.set_kv(&cursor_key, &cursor.to_string())?;
             }
         }
+        Err(e) => report.state_error = Some(format!("{e:#}")),
+    }
+
+    let mutes = db.mutes_to_sync()?;
+    match src.sync_mutes(&mutes) {
+        Ok(Some(shared)) => report.changed_mutes = db.adopt_mutes(&mutes, &shared)?,
+        Ok(None) => {}
         Err(e) => report.state_error = Some(format!("{e:#}")),
     }
 

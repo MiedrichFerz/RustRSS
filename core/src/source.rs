@@ -1,4 +1,5 @@
 use crate::model::{Feed, Story};
+use crate::mute::{MuteSync, SharedMutes};
 use anyhow::Result;
 use std::collections::HashSet;
 
@@ -53,6 +54,11 @@ pub trait FeedSource {
     /// Artikel, die `fetch_stories_since` nicht mehr liefert, für Backends ohne Änderungsliste.
     fn fetch_state_changes(&mut self, _cursor: Option<i64>, _unread: &[String]) -> Result<StateChanges> {
         Ok(StateChanges::default())
+    }
+
+    /// Gleicht die Stummschalt-Regeln ab. `None`, wenn das Backend keine kennt.
+    fn sync_mutes(&mut self, _local: &MuteSync) -> Result<Option<SharedMutes>> {
+        Ok(None)
     }
 
     fn mark_read(&mut self, story_ids: &[String]) -> Result<()>;

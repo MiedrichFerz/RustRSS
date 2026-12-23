@@ -44,7 +44,7 @@ Alles außer der KI läuft auf einem LXC mit 1 Kern und 512 MB. Nur das Bauen de
 ### 3. Homeserver in Betrieb nehmen
 - [ ] Schritte aus der README, danach laufen Sync und Aufbereitung im Hintergrund
 - [ ] Erreichbar nur im Heimnetz und über Tailscale, keine Portfreigabe im Router
-- [ ] Stummschalt-Regeln über den Server zwischen allen Geräten abgleichen (bisher gelten sie je Gerät)
+- [x] Stummschalt-Regeln über den Server zwischen allen Geräten abgleichen
 
 ### 4. Seite fürs Handy
 - [ ] Der Server liefert eine schlanke Webseite: Überblick, Liste, Artikel, gelesen und merken

@@ -10,6 +10,40 @@ pub struct Rule {
     pub feed_id: Option<String>,
 }
 
+/// Eine Regel ohne die Nummer, die nur in der jeweiligen Datenbank gilt.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Mute {
+    pub text: String,
+    pub feed_id: Option<String>,
+}
+
+impl Mute {
+    pub fn same(&self, other: &Mute) -> bool {
+        self.text.eq_ignore_ascii_case(&other.text) && self.feed_id == other.feed_id
+    }
+
+    pub fn is_in(&self, list: &[Mute]) -> bool {
+        list.iter().any(|m| m.same(self))
+    }
+}
+
+/// Gemeinsamer Stand der Regeln auf dem Homeserver.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SharedMutes {
+    /// Kennung der Server-Datenbank. Nach einer Neueinrichtung ist sie anders, und ein
+    /// leerer Server heißt dann nicht „alles gelöscht“.
+    pub store: String,
+    pub rules: Vec<Mute>,
+}
+
+/// Was ein Gerät zum Abgleich schickt.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MuteSync {
+    /// Stand nach dem letzten Abgleich. Der Vergleich mit `rules` zeigt, was neu und was gelöscht ist.
+    pub base: SharedMutes,
+    pub rules: Vec<Mute>,
+}
+
 /// Vorbereitete Regel, damit der Vergleich mit vielen Artikeln schnell ist.
 pub struct Matcher {
     needle: String,

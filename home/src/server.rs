@@ -7,13 +7,14 @@
 //!   GET  /api/changes?after=<nr> gelesen/gemerkt seit dem Lesezeichen, ohne `after` alles
 //!   GET  /api/unread?since=<unix> Kennungen aller ungelesenen Artikel
 //!   POST /api/stories   ["id", ...] liefert genau diese Artikel
+//!   POST /api/mutes     Stummschalt-Regeln eines Geräts einarbeiten, liefert den gemeinsamen Stand
 //!   POST /api/actions   [{"id": "...", "action": "read|unread|star|unstar"}]
 //!
 //! Aktionen der Clients landen in der Outbox des Servers und gehen beim
 //! nächsten Sync an NewsBlur – ein Sync wird dafür sofort angestoßen.
 
 use anyhow::{anyhow, Context, Result};
-use reader_core::{sync::sync, Config, Db};
+use reader_core::{mute::MuteSync, sync::sync, Config, Db};
 use reader_newsblur::NewsBlur;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -24,6 +25,8 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::SESSION_KEY;
 
 const TOKEN_KEY: &str = "server_token";
+/// Zufällige Kennung dieser Datenbank, siehe `SharedMutes`.
+const STORE_KEY: &str = "server_store";
 const MAX_BODY: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,18 +42,23 @@ pub struct ServeOptions {
 
 /// Gibt den Zugangsschlüssel zurück und legt ihn beim ersten Mal an.
 pub fn token(db: &Db) -> Result<String> {
-    if let Some(t) = db.get_kv(TOKEN_KEY)? {
+    random_once(db, TOKEN_KEY)
+}
+
+/// Zufallswert, der beim ersten Mal angelegt wird und dann gleich bleibt.
+fn random_once(db: &Db, key: &str) -> Result<String> {
+    if let Some(t) = db.get_kv(key)? {
         return Ok(t);
     }
     let mut buf = [0u8; 24];
     getrandom::fill(&mut buf).map_err(|e| anyhow!("Zufallszahlen nicht verfügbar: {e}"))?;
     let t: String = buf.iter().map(|b| format!("{b:02x}")).collect();
-    db.set_kv(TOKEN_KEY, &t)?;
+    db.set_kv(key, &t)?;
     Ok(t)
 }
 
 pub fn serve(cfg: &Config, opts: &ServeOptions) -> Result<()> {
-    let db = Db::open(&cfg.database_path()?)?;
+    let mut db = Db::open(&cfg.database_path()?)?;
     let token = token(&db)?;
     let server = Server::http(&opts.listen).map_err(|e| anyhow!("Kann {} nicht öffnen: {e}", opts.listen))?;
 
@@ -74,7 +82,7 @@ pub fn serve(cfg: &Config, opts: &ServeOptions) -> Result<()> {
     });
 
     for req in server.incoming_requests() {
-        let res = handle(&db, &token, req, &kick);
+        let res = handle(&mut db, &token, req, &kick);
         if let Err(e) = res {
             eprintln!("Anfrage fehlgeschlagen: {e:#}");
         }
@@ -110,7 +118,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn handle(db: &Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -> Result<()> {
+fn handle(db: &mut Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -> Result<()> {
     if !authorized(&req, token) {
         return Ok(req.respond(json_response(401, r#"{"error":"unauthorized"}"#.into()))?);
     }
@@ -141,6 +149,16 @@ fn handle(db: &Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -> Re
                     .filter_map(|id| db.story(id).transpose())
                     .collect::<Result<Vec<_>>>()
                     .and_then(|s| Ok((200, serde_json::to_string(&s)?))),
+                Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }).to_string())),
+            }
+        }
+        (Method::Post, "/api/mutes") => {
+            let mut body = String::new();
+            req.as_reader().take(MAX_BODY).read_to_string(&mut body)?;
+            match serde_json::from_str::<MuteSync>(&body) {
+                Ok(device) => random_once(db, STORE_KEY)
+                    .and_then(|store| db.merge_mutes(&store, &device))
+                    .and_then(|shared| Ok((200, serde_json::to_string(&shared)?))),
                 Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }).to_string())),
             }
         }
