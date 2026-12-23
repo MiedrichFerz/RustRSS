@@ -1,4 +1,16 @@
-# RSS-Reader (Rust + iced, NewsBlur)
+# RSS-Reader
+
+Schneller RSS-Reader für Windows und Mac, geschrieben in Rust mit [iced](https://iced.rs). Die Feeds verwaltet
+[NewsBlur](https://newsblur.com) (kostenlos bis 64 Seiten), gelesen wird aus einem lokalen Cache.
+
+- komplett per Tastatur bedienbar, Volltextsuche über alle Artikel
+- Artikel mit Formatierung und Bildern, auf Leertaste als bereinigter Volltext
+- fasst aktualisierte Artikel zusammen und zeigt ähnliche Artikel anderer Blogs
+- merken, aufschieben, teilen, sortieren, Gelesenes ausblenden
+- ungelesene Artikel bleiben 90 Tage lokal erhalten, auch ohne Internet lesbar
+- optionaler Homeserver, der rund um die Uhr sammelt
+
+Was noch fehlt, steht unter [Offene Punkte](#offene-punkte).
 
 ## Aufbau
 | Crate | Inhalt |
@@ -10,9 +22,8 @@
 | `gui` | iced-Oberfläche |
 
 ## Starten
-Alle `cargo`-Befehle im Ordner `reader` (dort liegt die `Cargo.toml`):
+[Rust](https://rustup.rs) installieren, das Repo klonen und in dessen Ordner:
 ```
-cd reader
 cargo run --release -p reader-gui          # GUI (fragt beim ersten Start nach dem NewsBlur-Login)
 cargo run --release -p reader -- login     # oder per Kommandozeile anmelden
 cargo run --release -p reader -- sync
@@ -40,40 +51,58 @@ Ohne Homeserver synchronisiert der Desktop direkt mit NewsBlur. Mit Homeserver
 holt dieser rund um die Uhr Artikel, solange er läuft. Der Desktop holt sich
 dann alles vom Server, auch wenn er selbst wochenlang aus war.
 
-### Proxmox-LXC mit Docker (empfohlen)
-**1. Projekt auf den LXC kopieren** (in PowerShell auf dem Windows-PC, ohne den
-großen `target`-Ordner; IP und Benutzer anpassen):
+### Installation auf Proxmox (LXC mit Docker)
+**1. LXC vorbereiten.** Ein Container mit Debian 12 genügt. In Proxmox unter *Optionen → Features* `nesting` und
+`keyctl` einschalten, sonst startet Docker nicht. Für den ersten Build sind 2 GB RAM und 10 GB Platte ein guter
+Richtwert, danach reicht deutlich weniger. Am besten eine feste IP vergeben (*Netzwerk*).
+
+**2. Docker und Git installieren** (im LXC als root, falls noch nicht vorhanden):
 ```
-cd ..   # in den Ordner, der `reader` enthält
-tar --exclude=target -czf reader.tar.gz reader
-scp reader.tar.gz root@192.168.1.20:/opt/
+apt update && apt install -y git curl
+curl -fsSL https://get.docker.com | sh
 ```
 
-**2. Im LXC bauen und starten:**
+**3. Projekt holen, bauen und starten:**
 ```
-cd /opt && tar -xzf reader.tar.gz && cd reader
+git clone https://github.com/MiedrichFerz/RustRSS.git /opt/rss-reader
+cd /opt/rss-reader
 docker compose up -d --build        # erster Build dauert einige Minuten
 ```
 
-**3. Bei NewsBlur anmelden:**
+**4. Bei NewsBlur anmelden** (Benutzername und Passwort, gespeichert wird nur die Sitzung):
 ```
 docker compose exec -it reader reader login
 docker compose restart reader       # danach sofort synchronisieren
+docker compose logs -f reader       # „Sync fertig“ abwarten, Strg+C beendet die Anzeige
 ```
 
-**4. Token für den Desktop holen:**
+**5. Token anzeigen und auf jedem Desktop eintragen:**
 ```
 docker compose exec reader reader token
-docker compose logs -f reader       # Sync-Meldungen ansehen
+```
+In die `config.toml` des Desktops (Pfad steht unten in den Einstellungen der App), danach die App neu starten:
+```toml
+[homeserver]
+url = "http://192.168.1.20:7070"    # IP des LXC
+token = "…"
 ```
 
-Daten (Config, Datenbank) liegen im Docker-Volume `reader-data` und überleben
-Updates. Dank `restart: unless-stopped` startet der Container nach einem
-Neustart des LXC von selbst. Für Updates: neues Archiv kopieren, entpacken,
-`docker compose up -d --build`.
+**6. Prüfen.** Nach dem Sync steht unten in der App, worüber synchronisiert wurde. Alternativ in PowerShell, ohne
+gültigen Token muss `401` kommen (heißt: Server erreichbar, Zugang geschützt):
+```
+curl.exe -s -o NUL -w "%{http_code}" http://192.168.1.20:7070/api/health
+```
 
-Die IP des LXC zeigt `ip -4 addr` im Container oder die Proxmox-Oberfläche
-(Container → Übersicht/Netzwerk). Am besten in Proxmox eine feste IP vergeben.
+**Aktualisieren:**
+```
+cd /opt/rss-reader && git pull && docker compose up -d --build
+```
+
+**Sichern:** Config, Datenbank und Token liegen im Docker-Volume `reader-data` und überstehen Updates. Ein
+Proxmox-Backup des LXC enthält sie mit. `docker compose down -v` löscht sie.
+
+Dank `restart: unless-stopped` startet der Container nach einem Neustart des LXC von selbst. Der Abstand der
+Synchronisierung steht als `--every 30` (Minuten) im `Dockerfile`.
 
 ### Ohne Docker
 ```
@@ -84,14 +113,9 @@ cargo build --release -p reader
 `serve` gibt beim Start den passenden Config-Block samt Token aus
 (später erneut mit `reader token`). Optionen: `--listen 0.0.0.0:7070`, `--every 30`.
 
-**Auf dem Desktop** in die `config.toml` (Pfad zeigt `reader status`):
-```toml
-[homeserver]
-url = "http://192.168.1.20:7070"
-token = "…"
-```
+Den Block wie in Schritt 5 in die `config.toml` des Desktops eintragen.
 
-Verhalten beim Sync:
+### Verhalten beim Sync
 - Homeserver erreichbar → Sync über den Homeserver. Gelesen/gemerkt geht an den
   Server, der es an NewsBlur weitergibt.
 - Homeserver aus → Rückfall auf NewsBlur direkt, falls auf dem Desktop
@@ -119,7 +143,7 @@ den Port ins Internet freizugeben.
 | `b` | Bilder ein-/ausschalten (ausgeschaltet wird nichts von fremden Servern geladen) |
 | `e` | ähnliche Artikel anderer Blogs auf-/zuklappen |
 | `t` | Sortierung wechseln: neueste, älteste, nach Blog |
-| `/` | Suche, Enter springt zum ersten Treffer, Esc leert die Suche |
+| `/` | Suche, Enter springt zum ersten Treffer, Esc oder das × im Feld leert die Suche |
 | `u` | gelesene Artikel und Blogs ohne neue Artikel aus-/einblenden (auch als Schieberegler unten links) |
 | `h` | negativ trainierte Artikel ein-/ausblenden |
 | `A` `A` | alles in der Ansicht als gelesen (zweimal drücken) |
@@ -156,8 +180,9 @@ Beides lässt sich in den Einstellungen abschalten. Die Schwelle steht als `SIMI
 
 ## Cache und Aufbewahrung
 Der lokale Cache entscheidet über „gelesen“. Artikel, die NewsBlur nach ~14 Tagen
-von selbst als gelesen markiert, bleiben lokal ungelesen. Einstellungen in
-`config.toml` (Pfad zeigt `reader` ohne Argumente):
+von selbst als gelesen markiert, bleiben lokal ungelesen. Die meisten Werte
+lassen sich in den Einstellungen der App ändern, alle stehen in der `config.toml`
+(Pfad: unten in den Einstellungen oder `reader` ohne Argumente):
 
 ```toml
 [retention]
@@ -173,7 +198,35 @@ interval_minutes = 30
 snooze_days = 3
 ```
 
-## Noch offen
+## Offene Punkte
 
-- Training (Like/Dislike für Autor, Tag, Titel) aus der GUI an NewsBlur senden
-- Bilder dauerhaft zwischenspeichern (bisher nur für die laufende Sitzung)
+### Homeserver in Betrieb nehmen
+- [ ] LXC auf Proxmox vorbereiten (`nesting`, `keyctl`, feste IP)
+- [ ] Docker-Image bauen und starten (noch ungetestet)
+- [ ] Auf dem Server bei NewsBlur anmelden und den ersten Sync abwarten
+- [ ] Token auf Windows-PC und Mac eintragen
+- [ ] Prüfen: Artikel kommen an, „gelesen“ und „gemerkt“ landen bei NewsBlur
+- [ ] Prüfen: Server ausschalten, der Desktop synchronisiert direkt weiter
+- [ ] Backup des LXC einrichten
+- [ ] Optional: Zugriff von unterwegs per VPN
+
+### Testen
+- [ ] App auf dem Mac bauen und durchprobieren
+- [ ] Ähnliche Artikel im Alltag beobachten und bei Bedarf die Schwelle anpassen
+- [ ] Vorschau im Alltag beobachten: Reste von Werbung oder fehlenden Text als Regel ergänzen
+
+### Verbessern
+- [ ] Tastenbelegung überarbeiten, eventuell einstellbar machen
+- [ ] Training (Like/Dislike für Autor, Tag, Titel) aus der App an NewsBlur senden
+- [ ] Bilder dauerhaft zwischenspeichern, bisher nur für die laufende Sitzung
+- [ ] Homeserver in den Einstellungen eintragen statt in der `config.toml`
+- [ ] GameStar-Videos: Reste wie „251 Aufrufe“ aus der Vorschau entfernen
+- [ ] Golem.de: Vorschau zeigt nur den Anriss, weil die Seite eine Zustimmung zu Cookies verlangt
+- [ ] Fertige Programme zum Herunterladen (Windows-Installer, Mac-App) statt `cargo run`
+
+### Ideen
+- [ ] Rückgängig für „alles gelesen“ und „bis hier gelesen“
+- [ ] Gespeicherte Suchen
+- [ ] Benachrichtigung bei bestimmten Themen
+- [ ] Feeds in der App hinzufügen und abbestellen, OPML-Import und -Export
+- [ ] Volltexte vorab laden, etwa für unterwegs

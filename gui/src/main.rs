@@ -168,6 +168,7 @@ enum Message {
     StorySelect(usize),
     Query(String),
     QuerySubmit,
+    ClearSearch,
     ListScrolled(scrollable::Viewport),
     OpenLink,
     SetToggle(Toggle, bool),
@@ -617,11 +618,7 @@ impl App {
                 return Task::batch([operation::focus(SEARCH_ID), operation::select_all(SEARCH_ID)]);
             }
             Key::Named(Named::Escape) if self.show_share => self.show_share = false,
-            Key::Named(Named::Escape) if !self.query.is_empty() => {
-                self.query.clear();
-                self.by_relevance = true;
-                self.reload_stories();
-            }
+            Key::Named(Named::Escape) if !self.query.is_empty() => self.clear_search(),
             Key::Named(Named::Space) => return self.open_preview(),
             Key::Named(Named::PageDown) => {
                 return operation::scroll_by(READER_ID, AbsoluteOffset { x: 0.0, y: PAGE_STEP });
@@ -687,6 +684,12 @@ impl App {
 
     pub fn font_step(&self, by: i32) -> Option<Message> {
         FONT_SIZES.contains(&self.font_size.saturating_add_signed(by)).then_some(Message::FontSize(by))
+    }
+
+    fn clear_search(&mut self) {
+        self.query.clear();
+        self.by_relevance = true;
+        self.reload_stories();
     }
 
     // ---------- Schnellvorschau ----------
@@ -844,6 +847,10 @@ impl App {
                 self.sel = None;
                 self.reload_stories();
             }
+            Message::ClearSearch => {
+                self.clear_search();
+                return operation::focus(SEARCH_ID);
+            }
             Message::QuerySubmit => {
                 // Fokus aus dem Suchfeld nehmen, damit j/k wieder funktionieren.
                 let first = self.select_story(0);
@@ -979,29 +986,22 @@ impl App {
     }
 
     fn view_main(&self) -> Element<'_, Message> {
-        let top = row![
-            text_input("Artikel durchsuchen …", &self.query)
-                .id(SEARCH_ID)
-                .on_input(Message::Query)
-                .on_submit(Message::QuerySubmit)
-                .padding([9, 14])
-                .size(14)
-                .style(style::input)
-                .width(Fill),
-            self.view_sync_button(),
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
-
-        let body = row![
+        // Suche und Listen teilen sich die linke Seite, der Artikel nutzt die volle Höhe.
+        let lists = row![
             container(self.view_nav()).padding(8).width(270).height(Fill).style(style::panel),
             container(self.view_list()).padding(8).width(440).height(Fill).style(style::panel),
+        ]
+        .spacing(10)
+        .height(Fill);
+        let search = row![self.view_search(), self.view_sync_button()].spacing(10).align_y(iced::Alignment::Center);
+        let body = row![
+            column![search, lists].spacing(10).width(720),
             container(self.view_reader()).padding(8).width(Fill).height(Fill).style(style::panel),
         ]
         .spacing(10)
         .height(Fill);
 
-        let main = column![top, body, self.view_footer()].spacing(10).padding(12);
+        let main = column![body, self.view_footer()].spacing(10).padding(12);
         if let (Some(p), Some(s)) = (&self.preview, self.selected()) {
             return stack![main, preview::view(self, p, s)].into();
         }
@@ -1009,6 +1009,28 @@ impl App {
             Some(d) => stack![main, self.view_dialog(d)].into(),
             None => main.into(),
         }
+    }
+
+    /// Suchfeld, mit Text darin samt x zum Leeren.
+    fn view_search(&self) -> Element<'_, Message> {
+        let input = text_input("Artikel durchsuchen …", &self.query)
+            .id(SEARCH_ID)
+            .on_input(Message::Query)
+            .on_submit(Message::QuerySubmit)
+            // Rechts bleibt Platz für das x.
+            .padding(iced::Padding { top: 9.0, right: 40.0, bottom: 9.0, left: 14.0 })
+            .size(14)
+            .style(style::input)
+            .width(Fill);
+        if self.query.is_empty() {
+            return input.into();
+        }
+        let clear = button(text("×").size(20).line_height(1.0))
+            .padding([3, 9])
+            .style(style::clear)
+            .on_press(Message::ClearSearch);
+        let clear = tooltip(clear, hint("Suche leeren"), tooltip::Position::Bottom).gap(6);
+        stack![input, container(clear).align_right(Fill).center_y(Fill).padding(iced::padding::right(5))].into()
     }
 
     /// Runder Pfeil, der sich während der Synchronisierung dreht.

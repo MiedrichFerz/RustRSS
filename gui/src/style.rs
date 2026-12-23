@@ -159,3 +159,9 @@ pub fn title_link(_: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style { text_color: if hovered { ACCENT } else { TEXT }, ..Default::default() }
 }
+
+/// Das x im Suchfeld.
+pub fn clear(_: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style { text_color: if hovered { ACCENT } else { DIM }, ..Default::default() }
+}
