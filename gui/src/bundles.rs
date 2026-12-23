@@ -52,6 +52,11 @@ impl Bundles {
         true
     }
 
+    /// Erste Artikel aller Bündel, die gerade auf- (`open`) oder zugeklappt sind.
+    pub fn heads(&self, open: bool) -> Vec<String> {
+        self.heads.keys().filter(|h| self.open.contains(*h) == open).cloned().collect()
+    }
+
     pub fn is_open(&self, head: &str) -> bool {
         self.open.contains(head)
     }
@@ -124,6 +129,7 @@ mod tests {
         assert!(b.toggle("a", &mut list) && b.is_open("a"));
         assert_eq!((ids(&list).as_str(), b.info("a").unwrap().1, b.hidden().count()), ("acdb", 2, 0));
         assert!(!b.toggle("b", &mut list));
+        assert_eq!((b.heads(true), b.heads(false)), (vec!["a".to_string()], vec![]));
         // Nach dem Neuladen bleibt es offen, Zuklappen geht auch von einem weiteren Artikel aus.
         list = b.arrange(all(), None);
         assert_eq!(ids(&list), "acdb");

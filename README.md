@@ -139,6 +139,7 @@ den Port ins Internet freizugeben.
 | `m` | gelesen / ungelesen umschalten |
 | `M` | alle Artikel des gebündelten Themas als gelesen |
 | `g` | gebündeltes Thema auf-/zuklappen (auch über „+2“ in der Zeile) |
+| `G` | im Überblick alle Berichte auf-/zuklappen |
 | `s` | merken |
 | `z` | aufschieben (Standard 3 Tage) |
 | `x` | Wörter stummschalten (auch über „Stumm“ über dem Artikel) |
@@ -188,8 +189,10 @@ Alles drei lässt sich in den Einstellungen abschalten. Die Schwelle steht als `
 ## Überblick
 
 Der Eintrag „Überblick“ ganz oben in der Seitenleiste zeigt die Themen, über die mindestens zwei Blogs berichten, die mit
-den meisten Blogs zuerst. Je Thema stehen dort Überschrift, Anriss und Quellen. `g` klappt die einzelnen Berichte auf,
-`M` markiert das ganze Thema als gelesen.
+den meisten Blogs zuerst. Je Thema stehen dort Überschrift, Anriss und Quellen. `M` markiert das ganze Thema als gelesen.
+
+Der Knopf „+ Berichte“ neben dem Titel (Taste `G`) klappt bei allen Themen die weiteren Berichte auf, nur mit
+Überschrift, damit sie sich vergleichen lassen. Die App merkt sich das. `g` oder „+2“ klappt ein einzelnes Thema auf.
 
 - Zeitraum: heute, gestern (nach Ortszeit) oder „Seit zuletzt“, also seit dem vorigen Programmstart. Wer die App
   innerhalb einer Stunde neu startet, bleibt beim bisherigen Zeitpunkt.

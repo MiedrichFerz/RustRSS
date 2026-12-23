@@ -43,6 +43,8 @@ const SCALE_KEY: &str = "gui_scale";
 const ROW_HEIGHT: f32 = 58.0;
 /// Im Überblick stehen zusätzlich die Quellen in der Zeile.
 const OVERVIEW_ROW_HEIGHT: f32 = 78.0;
+/// Weitere Berichte zu einem Thema im Überblick, nur mit Überschrift.
+const REPORT_ROW_HEIGHT: f32 = 26.0;
 /// So viele Artikel eines Zeitraums durchsucht der Überblick nach Themen.
 const OVERVIEW_LIMIT: u32 = 5000;
 const SEARCH_ID: &str = "search";
@@ -54,6 +56,8 @@ const PAGE_STEP: f32 = 400.0;
 const GAP: f32 = 6.0;
 const NAV_WIDTH: f32 = 235.0;
 const LIST_WIDTH: f32 = 540.0;
+/// Spalte mit Icon und Kurzname des Blogs in der Artikelliste.
+const BLOG_WIDTH: f32 = 74.0;
 const NO_FOCUS: &str = "none";
 
 const SHORTCUTS: &[(&[&str], &str)] = &[
@@ -65,6 +69,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["m"], "gelesen / ungelesen"),
     (&["M"], "ganzes Thema als gelesen markieren"),
     (&["g"], "gebündeltes Thema auf- / zuklappen"),
+    (&["G"], "im Überblick alle Berichte auf- / zuklappen"),
     (&["s"], "merken"),
     (&["z"], "aufschieben"),
     (&["x"], "Wörter stummschalten"),
@@ -192,6 +197,8 @@ struct App {
     font_size: u32,
     /// Zeitraum des Überblicks.
     period: Period,
+    /// Im Überblick stehen alle Berichte ausgeklappt unter ihrem Thema.
+    expanded: bool,
     /// Ab wann „seit zuletzt“ zählt.
     last_visit: i64,
     /// Skalierung der ganzen Oberfläche in Prozent, zusätzlich zu der des Systems.
@@ -223,6 +230,7 @@ enum Message {
     MarkSimilarRead,
     SetSort(Sort),
     SetPeriod(Period),
+    ToggleExpanded,
     ToggleRead,
     ToggleStar,
     Snooze,
@@ -255,6 +263,7 @@ impl App {
         let font_size = db.get_kv(FONT_SIZE_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(16);
         let scale = db.get_kv(SCALE_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(settings::SCALE_DEFAULT);
         let (period, last_visit) = (Period::load(&db), overview::start_visit(&db, now()));
+        let expanded = overview::load_expanded(&db);
         let mut app = App {
             cfg,
             db,
@@ -302,6 +311,7 @@ impl App {
             font_size: font_size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end()),
             scale: settings::clamp_scale(scale),
             period,
+            expanded,
             last_visit,
         };
         app.reload_nav();
@@ -372,8 +382,12 @@ impl App {
         self.nav.get(self.nav_idx) == Some(&Nav::Overview) && !self.searching()
     }
 
-    fn row_height(&self) -> f32 {
-        if self.in_overview() { OVERVIEW_ROW_HEIGHT } else { ROW_HEIGHT }
+    fn row_height(&self, s: &Story) -> f32 {
+        match (self.in_overview(), self.bundles.is_member(&s.id)) {
+            (true, true) => REPORT_ROW_HEIGHT,
+            (true, false) => OVERVIEW_ROW_HEIGHT,
+            _ => ROW_HEIGHT,
+        }
     }
 
     fn active_sort(&self) -> Sort {
@@ -437,6 +451,11 @@ impl App {
             let similar = self.db.similar_ids().unwrap_or_default();
             let topics = digest::overview(list, &similar, |s| !unread_only || open(s) || selected == Some(s.id.as_str()));
             self.stories = self.bundles.arrange(topics, selected);
+            if self.expanded {
+                for head in self.bundles.heads(false) {
+                    self.bundles.toggle(&head, &mut self.stories);
+                }
+            }
             return;
         }
         // Beim Suchen und bei „Nach Blog“ zählt die Reihenfolge, nicht das Thema.
@@ -463,6 +482,15 @@ impl App {
         if had_selection && self.sel.is_none() && let Some(pos) = head.and_then(|h| find(&h)) {
             // Der offene Artikel ist mit zugeklappt: weiter mit dem ersten des Bündels.
             self.show_story(pos);
+        }
+    }
+
+    /// Klappt im Überblick alle Berichte auf oder zu und merkt sich das.
+    fn toggle_expanded(&mut self) {
+        self.expanded = !self.expanded;
+        overview::save_expanded(&self.db, self.expanded);
+        for head in self.bundles.heads(!self.expanded) {
+            self.toggle_bundle(&head);
         }
     }
 
@@ -526,8 +554,8 @@ impl App {
         }
         self.show_story(idx);
         // Lese-Ansicht nach oben, Auswahl in der Liste sichtbar halten.
-        let height = self.row_height();
-        let top = idx as f32 * height;
+        let height = self.row_height(&self.stories[idx]);
+        let top: f32 = self.stories[..idx].iter().map(|s| self.row_height(s)).sum();
         let mut y = self.list_offset;
         if top < y {
             y = top;
@@ -601,7 +629,12 @@ impl App {
     }
 
     fn select_nav(&mut self, idx: usize) -> Task<Message> {
+        let was_overview = self.in_overview();
         self.nav_idx = idx.min(self.nav.len().saturating_sub(1));
+        if was_overview != self.in_overview() {
+            // Im Überblick Ausgeklapptes soll nicht in anderen Listen offen stehen und umgekehrt.
+            self.bundles.clear();
+        }
         self.sel = None;
         // Ein eben leer gelesener Blog verschwindet erst jetzt, beim Verlassen.
         self.reload_nav();
@@ -800,6 +833,7 @@ impl App {
                     self.toggle_bundle(&id);
                 }
             }
+            Key::Character("G") if self.in_overview() => self.toggle_expanded(),
             Key::Character("s") => self.toggle_star(),
             Key::Character("z") => self.snooze(),
             Key::Character("x") => return self.open_mute(),
@@ -1113,6 +1147,7 @@ impl App {
             Message::MarkSimilarRead => self.mark_similar_read(),
             Message::SetSort(s) => return self.set_sort(s),
             Message::SetPeriod(p) => return self.set_period(p),
+            Message::ToggleExpanded => self.toggle_expanded(),
             Message::ToggleRead => self.toggle_read(),
             Message::ToggleStar => self.toggle_star(),
             Message::Snooze => self.snooze(),
@@ -1379,7 +1414,9 @@ impl App {
             return column![head, container(text(msg).size(14).color(style::DIM)).center(Fill)].into();
         }
         let now = now();
-        let items = self.stories.iter().enumerate().map(|(i, s)| self.view_row(i, s, now));
+        let items = self.stories.iter().enumerate().map(|(i, s)| {
+            if self.in_overview() && self.bundles.is_member(&s.id) { self.view_report(i, s) } else { self.view_row(i, s, now) }
+        });
         let list = slim_scroll(column(items).padding(iced::padding::right(12)))
             .id(LIST_ID)
             .on_scroll(Message::ListScrolled);
@@ -1448,6 +1485,32 @@ impl App {
         tools.into()
     }
 
+    /// Weiterer Bericht im Überblick: nur Blog und Überschrift, klein und grau. Die Überschrift steht
+    /// genau unter der des Themas, so lassen sie sich vergleichen.
+    fn view_report<'a>(&'a self, i: usize, s: &'a Story) -> Element<'a, Message> {
+        let color = match (Some(i) == self.sel, s.read) {
+            (true, _) => style::TEXT,
+            (_, true) => style::DIM.scale_alpha(0.7),
+            _ => style::DIM,
+        };
+        let small = |t: String, size: f32| text(t).size(size).color(color).wrapping(text::Wrapping::None);
+        let dot = container(Space::new().width(5).height(5)).style(style::dot(!s.read));
+        let blog = container(small(short_name(&self.feed_title(&s.feed_id)), 10.0)).center_x(BLOG_WIDTH).clip(true);
+        let marker = if s.starred { "★ " } else { "" };
+        let title = small(format!("{marker}{}", decode_entities(&s.title)), 12.0);
+        let content = row![container(dot).center_x(8), blog, container(title).width(Fill).clip(true)]
+            .spacing(8)
+            .height(Fill)
+            .align_y(iced::Alignment::Center);
+        button(content)
+            .width(Fill)
+            .height(REPORT_ROW_HEIGHT)
+            .padding(iced::Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 6.0 })
+            .style(style::list_row(Some(i) == self.sel))
+            .on_press(Message::StorySelect(i))
+            .into()
+    }
+
     /// Eine Zeile der Liste: Blog, Titel mit Mini-Zusammenfassung, Alter und Marken.
     fn view_row<'a>(&'a self, i: usize, s: &'a Story, now: i64) -> Element<'a, Message> {
         let marker = match (s.starred, s.score) {
@@ -1478,7 +1541,7 @@ impl App {
 
         let dot = container(Space::new().width(8).height(8)).style(style::dot(!s.read));
         let blog = text(short_name(&self.feed_title(&s.feed_id))).size(10).color(style::DIM).wrapping(text::Wrapping::None);
-        let blog = column![self.icon(&s.feed_id), blog].spacing(5).width(74).align_x(iced::Alignment::Center).clip(true);
+        let blog = column![self.icon(&s.feed_id), blog].spacing(5).width(BLOG_WIDTH).align_x(iced::Alignment::Center).clip(true);
 
         let mut side = column![text(fmt_age(now - s.published, s.published)).size(11).color(style::DIM)]
             .spacing(4)
@@ -1497,14 +1560,16 @@ impl App {
         {
             side = side.push(badge(format!("≈ {n}")));
         }
+        // Im Überblick mehr Abstand nach oben, damit die Berichte darunter zu ihrem Thema gehören.
+        let top = if self.in_overview() { 14.0 } else { 6.0 };
         let indent = if self.bundles.is_member(&s.id) { 18.0 } else { 0.0 };
         let content = row![dot, blog, lines, side]
             .spacing(8)
             .align_y(iced::Alignment::Center);
         button(content)
             .width(Fill)
-            .height(self.row_height())
-            .padding(iced::Padding { top: 6.0, right: 8.0, bottom: 6.0, left: 6.0 + indent })
+            .height(self.row_height(s))
+            .padding(iced::Padding { top, right: 8.0, bottom: 0.0, left: 6.0 + indent })
             .style(style::list_row(Some(i) == self.sel))
             .on_press(Message::StorySelect(i))
             .into()
@@ -1537,7 +1602,14 @@ impl App {
             .on_press_maybe(selected.map(|_| Message::ToggleRead));
         let toggle = tooltip(toggle, hint(label), tooltip::Position::Bottom).gap(6);
 
-        row![container(title).width(Fill).clip(true), sorts, toggle]
+        let mut head = row![title].spacing(10).align_y(iced::Alignment::Center);
+        if self.in_overview() {
+            let hint = hint(if self.expanded { "Berichte zuklappen (G)" } else { "Alle Berichte ausklappen (G)" });
+            let label = if self.expanded { "− Berichte" } else { "+ Berichte" };
+            let button = tool(label, self.expanded, Some(Message::ToggleExpanded));
+            head = head.push(tooltip(button, hint, tooltip::Position::Bottom).gap(6));
+        }
+        row![container(head).width(Fill).clip(true), sorts, toggle]
             .spacing(6)
             .padding(iced::Padding { top: 2.0, right: 6.0, bottom: 2.0, left: 12.0 })
             .align_y(iced::Alignment::Center)

@@ -3,6 +3,7 @@
 use reader_core::Db;
 
 const PERIOD_KEY: &str = "gui_overview_period";
+const EXPANDED_KEY: &str = "gui_overview_expanded";
 const LAST_OPEN_KEY: &str = "gui_last_open";
 const SINCE_KEY: &str = "gui_since";
 /// Wer die App so schnell wieder öffnet, hat sie nicht wirklich verlassen.
@@ -56,6 +57,15 @@ impl Period {
             Period::SinceLast => (last_visit, None),
         })
     }
+}
+
+/// Ob der Überblick alle Berichte ausgeklappt zeigt.
+pub fn load_expanded(db: &Db) -> bool {
+    db.get_kv(EXPANDED_KEY).ok().flatten().as_deref() == Some("1")
+}
+
+pub fn save_expanded(db: &Db, on: bool) {
+    let _ = db.set_kv(EXPANDED_KEY, if on { "1" } else { "0" });
 }
 
 /// Merkt sich den Programmstart und gibt zurück, ab wann „seit zuletzt“ zählt.
