@@ -5,6 +5,20 @@ use iced::widget::{column, container, row, scrollable, text, Space};
 use iced::{Alignment, Element, Fill};
 use reader_core::Config;
 
+pub const SCALE_DEFAULT: u32 = 100;
+const SCALES: std::ops::RangeInclusive<u32> = 70..=150;
+const SCALE_STEP: u32 = 5;
+
+pub fn clamp_scale(percent: u32) -> u32 {
+    percent.clamp(*SCALES.start(), *SCALES.end())
+}
+
+/// Nächste Skalierung in Prozent, `None` am Ende der Skala.
+pub fn next_scale(current: u32, up: bool) -> Option<u32> {
+    let next = if up { current + SCALE_STEP } else { current.saturating_sub(SCALE_STEP) };
+    SCALES.contains(&next).then_some(next)
+}
+
 /// Alles, was sich mit einem Schieberegler ein- und ausschalten lässt.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Toggle {
@@ -101,16 +115,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
         line(title, hint, stepper(n.label(&app.cfg), step(false), step(true)))
     };
     let font_size = stepper(app.font_size.to_string(), app.font_step(-1), app.font_step(1));
+    let scale = |up| next_scale(app.scale, up).map(Message::Scale);
+    let scale = stepper(format!("{} %", app.scale), scale(false), scale(true));
     let path = Config::path().map(|p| p.display().to_string()).unwrap_or_default();
     let manage_mutes = tool("Verwalten", false, Some(Message::Dialog(Some(Dialog::Mute))));
     let content = column![
+        section("Darstellung"),
+        line("Skalierung", "Für die ganze Oberfläche, gilt nur auf diesem Gerät", scale),
+        line("Schriftgröße", "Für den Text im Lesebereich", font_size),
         section("Artikel"),
         toggle(Toggle::HideOutdated, "Doppelte ausblenden", "Zeigt von aktualisierten Artikeln nur die neueste Fassung"),
         toggle(Toggle::Similar, "Ähnliche Artikel anzeigen", "Findet Berichte anderer Blogs zum selben Thema"),
         toggle(Toggle::Bundle, "Themen bündeln", "Mehrere Berichte zum selben Thema stehen in einer Zeile"),
         toggle(Toggle::UnreadOnly, "Gelesenes ausblenden", "Auch Blogs ohne neue Artikel verschwinden"),
         toggle(Toggle::Pictures, "Bilder laden", "Ausgeschaltet stehen dort nur Links"),
-        line("Schriftgröße", "Für den Text im Lesebereich", font_size),
         line("Stummgeschaltete Wörter", "Blendet passende Artikel aus", manage_mutes),
         section("Synchronisierung"),
         number(Number::SyncInterval, "Automatisch alle", "Solange die App läuft"),
@@ -149,6 +167,13 @@ fn stepper<'a>(value: String, down: Option<Message>, up: Option<Message>) -> Ele
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_stays_in_range() {
+        assert_eq!((next_scale(100, true), next_scale(100, false)), (Some(105), Some(95)));
+        assert_eq!((next_scale(150, true), next_scale(70, false)), (None, None));
+        assert_eq!((clamp_scale(0), clamp_scale(900)), (70, 150));
+    }
 
     #[test]
     fn numbers_step_through_scale() {

@@ -143,6 +143,7 @@ den Port ins Internet freizugeben.
 | `x` | Wörter stummschalten (auch über „Stumm“ über dem Artikel) |
 | `c` | Link des Artikels kopieren (weitere Ziele unter „Teilen“ über dem Artikel) |
 | `+` / `-` | Schrift im Artikel größer / kleiner |
+| `Strg` / `Cmd` mit `+`, `-`, `0` | ganze Oberfläche größer / kleiner / 100 % (auch in den Einstellungen, gilt je Gerät) |
 | `b` | Bilder ein-/ausschalten (ausgeschaltet wird nichts von fremden Servern geladen) |
 | `e` | ähnliche Artikel anderer Blogs auf-/zuklappen |
 | `t` | Sortierung wechseln: neueste, älteste, nach Blog |

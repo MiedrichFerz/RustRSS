@@ -37,6 +37,7 @@ use slider::Slider;
 const SORT_KEY: &str = "gui_sort";
 const FONT_SIZE_KEY: &str = "gui_font_size";
 const FONT_SIZES: std::ops::RangeInclusive<u32> = 12..=28;
+const SCALE_KEY: &str = "gui_scale";
 const ROW_HEIGHT: f32 = 58.0;
 const SEARCH_ID: &str = "search";
 const LIST_ID: &str = "list";
@@ -63,6 +64,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["x"], "Wörter stummschalten"),
     (&["c"], "Link kopieren"),
     (&["+", "-"], "Schrift größer / kleiner"),
+    (if cfg!(target_os = "macos") { &["Cmd +", "Cmd -"] } else { &["Strg +", "Strg -"] }, "Oberfläche größer / kleiner"),
     (&["b"], "Bilder ein- / ausschalten"),
     (&["t"], "Sortierung wechseln"),
     (&["A", "A"], "alles in der Ansicht als gelesen markieren"),
@@ -92,6 +94,7 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(|app: &App| app.theme.clone())
         .default_font(FONT)
+        .scale_factor(|app: &App| app.scale as f32 / 100.0)
         .window(window::Settings {
             size: iced::Size::new(1400.0, 860.0),
             icon: window::icon::from_file_data(LOGO, None).ok(),
@@ -180,6 +183,8 @@ struct App {
     by_relevance: bool,
     show_share: bool,
     font_size: u32,
+    /// Skalierung der ganzen Oberfläche in Prozent, zusätzlich zu der des Systems.
+    scale: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +217,7 @@ enum Message {
     ToggleShare,
     Share(share::Target),
     FontSize(i32),
+    Scale(u32),
     PictureLoaded(String, Picture),
     OpenUrl(String),
     Sync,
@@ -235,6 +241,7 @@ impl App {
         });
         let sort = db.get_kv(SORT_KEY).ok().flatten().map_or(Sort::Newest, |s| sort_from_key(&s));
         let font_size = db.get_kv(FONT_SIZE_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(16);
+        let scale = db.get_kv(SCALE_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(settings::SCALE_DEFAULT);
         let mut app = App {
             cfg,
             db,
@@ -280,6 +287,7 @@ impl App {
             by_relevance: true,
             show_share: false,
             font_size: font_size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end()),
+            scale: settings::clamp_scale(scale),
         };
         app.reload_nav();
         app.reload_stories();
@@ -569,6 +577,12 @@ impl App {
         operation::snap_to(LIST_ID, RelativeOffset::START)
     }
 
+    fn set_scale(&mut self, percent: u32) {
+        self.scale = settings::clamp_scale(percent);
+        let _ = self.db.set_kv(SCALE_KEY, &self.scale.to_string());
+        self.status = format!("Skalierung {} %", self.scale);
+    }
+
     fn change_font_size(&mut self, by: i32) {
         let size = self.font_size.saturating_add_signed(by);
         self.font_size = size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
@@ -679,6 +693,16 @@ impl App {
         let keyboard::Event::KeyPressed { modified_key, modifiers, .. } = event else {
             return Task::none();
         };
+        // Cmd auf dem Mac, sonst Strg. „=“ liegt auf US-Tastaturen auf der Plus-Taste.
+        if modifiers.command() && !modifiers.alt() {
+            match modified_key.as_ref() {
+                Key::Character("+" | "=") => self.set_scale(settings::next_scale(self.scale, true).unwrap_or(self.scale)),
+                Key::Character("-") => self.set_scale(settings::next_scale(self.scale, false).unwrap_or(self.scale)),
+                Key::Character("0") => self.set_scale(settings::SCALE_DEFAULT),
+                _ => {}
+            }
+            return Task::none();
+        }
         if modifiers.control() || modifiers.alt() || !matches!(self.screen, Screen::Main) {
             return Task::none();
         }
@@ -1045,6 +1069,7 @@ impl App {
             Message::ToggleShare => self.show_share = !self.show_share,
             Message::Share(t) => return self.share(t),
             Message::FontSize(by) => self.change_font_size(by),
+            Message::Scale(percent) => self.set_scale(percent),
             Message::PictureLoaded(url, picture) => self.pictures.insert(url, picture),
             Message::OpenUrl(url) => self.open_url(&url),
             Message::LoginUser(u) => {
