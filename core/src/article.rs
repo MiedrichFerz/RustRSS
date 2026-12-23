@@ -13,7 +13,7 @@ pub const PIXEL_SIZE: u32 = 2;
 /// Bilder bis zu dieser Kantenlänge sind Smileys und Ähnliches, dafür steht ihr Alternativtext.
 const INLINE_SIZE: u32 = 32;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Span {
     pub text: String,
     pub bold: bool,
@@ -22,7 +22,7 @@ pub struct Span {
     pub link: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Kind {
     Paragraph(Vec<Span>),
     /// Überschrift mit Ebene 1–6.
@@ -34,7 +34,7 @@ pub enum Kind {
     Rule,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Block {
     pub kind: Kind,
     /// Einrückung durch Listen, 0 = keine.

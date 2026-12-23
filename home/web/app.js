@@ -1,0 +1,375 @@
+'use strict';
+// Seite fürs Handy. Texte aus Artikeln kommen nur als Text ins Dokument, nie als HTML.
+
+const $ = id => document.getElementById(id);
+const top_ = $('top'), main = $('main'), tabs = $('tabs'), toast = $('toast');
+
+const TABS = [['overview', 'Überblick'], ['all', 'Alle'], ['starred', 'Gemerkt'], ['feeds', 'Blogs'], ['search', 'Suche']];
+const PERIODS = [['today', 'Heute'], ['yesterday', 'Gestern'], ['3days', '3 Tage'], ['week', 'Woche']];
+
+/** Geladene Listen mit Scrollstand, damit „Zurück“ dort landet, wo man war. */
+const lists = new Map();
+const blogs = new Map();  // Name je Blog
+let shown = '';     // Adresse der gerade gezeigten Ansicht
+let run = 0;        // Zähler gegen verspätete Antworten
+let lastList = '#overview';
+
+const setting = (name, standard) => localStorage.getItem(name) ?? standard;
+const unreadOnly = () => setting('unread', '1') === '1';
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props)) {
+    if (value == null || value === false) continue;
+    if (name.startsWith('on')) node.addEventListener(name.slice(2), value);
+    else if (name === 'class') node.className = value;
+    else node.setAttribute(name, value === true ? '' : value);
+  }
+  node.append(...children.filter(c => c != null && c !== false));
+  return node;
+}
+
+let toastTimer;
+function say(text) {
+  toast.textContent = text;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
+}
+
+class LoggedOut extends Error {}
+
+async function api(path, body) {
+  const options = { headers: { 'X-Reader': '1' }, credentials: 'same-origin' };
+  if (body !== undefined) {
+    options.method = 'POST';
+    options.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(path, options);
+  } catch {
+    throw new Error('Homeserver nicht erreichbar');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) throw new LoggedOut('Nicht angemeldet');
+  if (!res.ok) throw new Error(data.error || `Fehler ${res.status}`);
+  return data;
+}
+
+function when(seconds) {
+  const date = new Date(seconds * 1000), now = new Date();
+  return date.toDateString() === now.toDateString()
+    ? date.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })
+    : date.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' });
+}
+
+/** Nur echte Webadressen werden zu Links. */
+const web = url => /^https?:\/\//i.test(url || '') ? url : null;
+const link = (url, ...children) => el('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, ...children);
+
+/** Überträgt einen neuen Stand in alle geladenen Listen. */
+function remember(id, change) {
+  for (const { data } of lists.values()) {
+    for (const item of data.items || []) {
+      for (const s of [item, ...(item.members || [])]) if (s.id === id) Object.assign(s, change);
+    }
+  }
+}
+
+async function act(story, action) {
+  const [name, value] = { read: ['read', true], unread: ['read', false], star: ['starred', true], unstar: ['starred', false] }[action];
+  await api('/web/actions', [{ id: story.id, action }]);
+  story[name] = value;
+  remember(story.id, { [name]: value });
+  if (name === 'read') lists.delete('#feeds'); // Zahlen stimmen nicht mehr
+}
+
+// ---------- Listen ----------
+
+function row(s, more) {
+  const open = el('button', { class: 'open', onclick: () => { location.hash = 'story/' + encodeURIComponent(s.id); } },
+    el('span', { class: 'meta' }, !s.read && el('span', { class: 'dot', role: 'img', 'aria-label': 'ungelesen' }),
+      s.blog, ' · ', when(s.published), s.starred && ' · ★'),
+    el('span', { class: 'title' }, s.title),
+    s.topic && el('span', { class: 'topic' }, s.topic),
+    s.teaser && el('span', { class: 'teaser' }, s.teaser),
+    s.blogs?.length > 1 && el('span', { class: 'blogs' }, `${s.blogs.length} Blogs: ${s.blogs.join(', ')}`));
+  return el('div', { class: `row${s.read ? ' read' : ''}${s.gold ? ' gold' : ''}` }, open, more);
+}
+
+function entry(s, expanded) {
+  if (!s.members?.length) return [row(s)];
+  const members = el('div', { class: 'members' }, ...s.members.map(m => row(m)));
+  members.hidden = !expanded.has(s.id);
+  const label = () => { more.textContent = members.hidden ? `+${s.members.length}` : '–'; };
+  const more = el('button', {
+    class: 'more', 'aria-label': 'Weitere Berichte', 'aria-expanded': String(!members.hidden),
+    onclick: () => {
+      members.hidden = !members.hidden;
+      members.hidden ? expanded.delete(s.id) : expanded.add(s.id);
+      more.setAttribute('aria-expanded', String(!members.hidden));
+      label();
+    },
+  });
+  label();
+  return [row(s, more), members];
+}
+
+function showItems({ data, expanded }, empty) {
+  main.replaceChildren(...(data.items.length
+    ? data.items.flatMap(s => entry(s, expanded))
+    : [el('p', { class: 'note' }, empty)]));
+}
+
+function chip(text, on, onclick) {
+  return el('button', { class: on ? 'chip on' : 'chip', 'aria-pressed': String(on), onclick }, text);
+}
+
+function heading(title, { filter = true, back = false } = {}) {
+  return el('div', { class: 'bar' },
+    back && el('button', { class: 'chip', 'aria-label': 'Zurück', onclick: () => { location.hash = back; } }, '‹'),
+    el('h1', {}, title),
+    filter && chip('Ungelesen', unreadOnly(), () => {
+      localStorage.setItem('unread', unreadOnly() ? '0' : '1');
+      reload();
+    }),
+    el('button', { class: 'chip', 'aria-label': 'Neu laden', onclick: reload }, '↻'));
+}
+
+function reload() {
+  lists.clear();
+  shown = '';
+  route();
+}
+
+/** Lädt eine Liste oder nimmt die schon geladene. `null` = inzwischen ist eine andere Ansicht dran. */
+async function load(key, path) {
+  const mine = run;
+  if (!lists.has(key)) {
+    main.replaceChildren(el('p', { class: 'note' }, 'Wird geladen …'));
+    const data = await api(path);
+    if (mine !== run) return null;
+    lists.set(key, { data, expanded: new Set(), scroll: 0 });
+  }
+  return lists.get(key);
+}
+
+async function showList(key, path, empty) {
+  const list = await load(key, path);
+  if (!list) return;
+  showItems(list, empty);
+  scrollTo(0, list.scroll);
+}
+
+const query = args => '/web/list?' + new URLSearchParams({ ...args, unread: unreadOnly() ? '1' : '0' });
+const nothing = () => unreadOnly() ? 'Nichts Ungelesenes.' : 'Keine Artikel.';
+
+const views = {
+  overview(key) {
+    const period = setting('period', 'today');
+    top_.replaceChildren(heading('Überblick'), el('div', { class: 'chips' }, ...PERIODS.map(([id, name]) =>
+      chip(name, id === period, () => { localStorage.setItem('period', id); reload(); }))));
+    return showList(key, query({ view: 'overview', period }), nothing());
+  },
+  all(key) {
+    top_.replaceChildren(heading('Alle Artikel'));
+    return showList(key, query({ view: 'all' }), nothing());
+  },
+  starred(key) {
+    top_.replaceChildren(heading('Gemerkt', { filter: false }));
+    return showList(key, query({ view: 'starred' }), 'Noch nichts gemerkt.');
+  },
+  async feeds(key) {
+    top_.replaceChildren(heading('Blogs', { filter: false }));
+    const list = await load(key, '/web/nav');
+    if (!list) return;
+    for (const f of list.data.feeds) blogs.set(f.id, f.title);
+    // Blogs mit Ungelesenem zuerst, sonst bleibt die Reihenfolge.
+    const feeds = [...list.data.feeds].sort((a, b) => (b.unread > 0) - (a.unread > 0));
+    main.replaceChildren(...feeds.map(f => el('button', {
+      class: 'feed', onclick: () => { location.hash = 'feed/' + encodeURIComponent(f.id); },
+    }, f.icon ? el('img', { src: 'data:image/png;base64,' + f.icon, alt: '' }) : el('i'),
+      el('span', {}, f.title), f.unread > 0 && el('b', {}, String(f.unread)))),
+    el('p', { class: 'note' }, el('button', { class: 'chip', onclick: logout }, 'Abmelden')));
+    scrollTo(0, list.scroll);
+  },
+  async feed(key, id) {
+    top_.replaceChildren(heading(blogs.get(id) || 'Blog', { back: 'feeds' }));
+    await showList(key, query({ view: 'feed', feed: id }), nothing());
+  },
+  async search(key, words) {
+    const input = el('input', { type: 'search', placeholder: 'Artikel durchsuchen …', 'aria-label': 'Suche', enterkeyhint: 'search', value: words });
+    top_.replaceChildren(el('form', {
+      class: 'bar', onsubmit: e => {
+        e.preventDefault();
+        input.blur();
+        location.hash = 'search/' + encodeURIComponent(input.value.trim());
+      },
+    }, input));
+    if (words) return showList(key, query({ view: 'search', q: words }), 'Keine Treffer.');
+    main.replaceChildren(el('p', { class: 'note' }, 'Durchsucht Titel und Text aller gespeicherten Artikel.'));
+    input.focus();
+  },
+  story: showStory,
+};
+
+// ---------- Artikel ----------
+
+function span(s) {
+  let node = document.createTextNode(s.text);
+  if (s.code) node = el('code', {}, node);
+  if (s.bold) node = el('strong', {}, node);
+  if (s.italic) node = el('em', {}, node);
+  return web(s.link) ? link(s.link, node) : node;
+}
+
+function content(kind) {
+  if (kind === 'Rule') return el('hr');
+  const [[name, value]] = Object.entries(kind);
+  switch (name) {
+    case 'Paragraph': return el('p', {}, ...value.map(span));
+    case 'Heading': return el('h2', {}, ...value[1].map(span));
+    case 'Caption': return el('p', { class: 'caption' }, ...value.map(span));
+    case 'Code': return el('pre', {}, value);
+    case 'Image': {
+      if (!web(value.url)) return null;
+      const image = el('img', { src: value.url, alt: value.alt, loading: 'lazy' });
+      image.addEventListener('error', () => image.remove());
+      return web(value.link) ? link(value.link, image) : image;
+    }
+    default: return null;
+  }
+}
+
+function block(b) {
+  let node = content(b.kind);
+  if (!node) return null;
+  if (b.marker) node = el('div', { class: 'item' }, el('span', { class: 'marker' }, b.marker), node);
+  const classes = [b.indent && `in${Math.min(b.indent, 3)}`, b.quote && 'quote'].filter(Boolean);
+  return classes.length ? el('div', { class: classes.join(' ') }, node) : node;
+}
+
+async function showStory(key, id) {
+  const mine = run;
+  const back = el('button', { class: 'chip', onclick: () => { location.hash = lastList; } }, '‹ Zurück');
+  top_.replaceChildren(el('div', { class: 'bar' }, back));
+  main.replaceChildren(el('p', { class: 'note' }, 'Wird geladen …'));
+  const s = await api('/web/story?id=' + encodeURIComponent(id));
+  if (mine !== run) return;
+
+  const toggle = (on, yes, no, does, undoes) => {
+    const button = el('button', {
+      onclick: async () => {
+        button.disabled = true;
+        try { await act(s, on() ? undoes : does); } catch (e) { failed(e); }
+        button.disabled = false;
+        paint();
+      },
+    });
+    const paint = () => {
+      button.className = on() ? 'chip on' : 'chip';
+      button.textContent = on() ? yes : no;
+    };
+    paint();
+    return { button, paint };
+  };
+  const star = toggle(() => s.starred, '★ Gemerkt', '☆ Merken', 'star', 'unstar');
+  const unread = toggle(() => !s.read, 'Ungelesen', 'Gelesen', 'unread', 'read');
+  top_.replaceChildren(el('div', { class: 'bar' }, back, el('span', { class: 'space' }), unread.button, star.button));
+
+  const share = web(s.url) && navigator.share && el('button', {
+    class: 'chip', onclick: () => navigator.share({ title: s.title, url: s.url }).catch(() => {}),
+  }, 'Teilen');
+  const source = web(s.url) && link(s.url, 'Im Browser öffnen');
+  if (source) source.className = 'chip main';
+  main.replaceChildren(el('article', {},
+    el('div', { class: 'meta' }, s.blog),
+    el('h1', {}, s.title),
+    el('div', { class: 'meta' }, [new Date(s.published * 1000).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' }), s.author].filter(Boolean).join(' · ')),
+    ...s.blocks.map(block).filter(Boolean),
+    el('div', { class: 'chips' }, source, share),
+    s.similar.length > 0 && el('h2', {}, 'Ähnliche Artikel'),
+    ...s.similar.map(o => el('p', {}, el('a', { href: '#story/' + encodeURIComponent(o.id) }, o.title)))));
+  scrollTo(0, 0);
+
+  if (!s.read) {
+    try { await act(s, 'read'); } catch (e) { failed(e); }
+    if (mine === run) unread.paint();
+  }
+}
+
+// ---------- Anmeldung und Ablauf ----------
+
+function showLogin() {
+  run++;
+  shown = '';
+  lists.clear();
+  tabs.hidden = true;
+  top_.replaceChildren();
+  const code = el('input', { name: 'code', autocomplete: 'one-time-code', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', 'aria-label': 'Code', placeholder: 'Code' });
+  main.replaceChildren(el('form', {
+    class: 'login', onsubmit: async e => {
+      e.preventDefault();
+      try {
+        await api('/web/login', { code: code.value });
+        route();
+      } catch (err) {
+        code.value = '';
+        say(err.message);
+      }
+    },
+  }, el('img', { src: '/icon.png', alt: '' }), el('h1', {}, 'RSS-Reader'),
+    el('p', {}, 'Den Code zeigt „reader pair“ auf dem Homeserver. Er gilt 10 Minuten.'),
+    code, el('button', { class: 'chip main' }, 'Anmelden')));
+  code.focus();
+}
+
+async function logout() {
+  try {
+    await api('/web/logout', {});
+    showLogin();
+  } catch (e) { failed(e); }
+}
+
+function failed(error) {
+  if (error instanceof LoggedOut) showLogin();
+  else say(error.message);
+}
+
+async function route() {
+  const old = lists.get(shown);
+  if (old) old.scroll = scrollY;
+  run++;
+  const mine = run;
+  const hash = location.hash || '#overview';
+  const [name, ...rest] = hash.slice(1).split('/');
+  const view = Object.hasOwn(views, name) ? name : 'overview';
+  shown = view === 'story' ? '' : hash;
+  if (view !== 'story') lastList = hash;
+
+  const tab = view === 'feed' ? 'feeds' : view;
+  tabs.hidden = view === 'story';
+  tabs.replaceChildren(...TABS.map(([id, label]) => el('button', {
+    class: id === tab && 'on', 'aria-current': id === tab && 'page',
+    // Ein Tipp auf den Reiter lädt frisch, nur „Zurück“ zeigt den alten Stand.
+    onclick: () => {
+      lists.delete('#' + id);
+      if (location.hash === '#' + id) reload(); else location.hash = id;
+    },
+  }, label)));
+
+  let arg = '';
+  try { arg = decodeURIComponent(rest.join('/')); } catch { /* kaputte Adresse */ }
+  try {
+    await views[view](hash, arg);
+  } catch (error) {
+    if (mine !== run) return;
+    if (!(error instanceof LoggedOut)) main.replaceChildren(el('p', { class: 'note' }, error.message));
+    failed(error);
+  }
+}
+
+history.scrollRestoration = 'manual';
+addEventListener('hashchange', route);
+route();

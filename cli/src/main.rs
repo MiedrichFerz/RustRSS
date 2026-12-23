@@ -7,6 +7,7 @@
 //!   reader serve                 als Homeserver laufen (Standard 0.0.0.0:7070, alle 30 Min.)
 //!   reader serve --listen 0.0.0.0:7070 --every 30
 //!   reader token                 Zugangsschlüssel des Homeservers anzeigen
+//!   reader pair                  Einmal-Code für die Anmeldung am Handy anzeigen
 //!   reader status                Überblick über den Cache
 //!   reader search <Begriff>      im Cache suchen
 //!
@@ -73,6 +74,10 @@ fn run() -> Result<()> {
             drop(db);
             server::serve(&cfg, &opts)
         }
+        Some("pair") => {
+            println!("Code fürs Handy: {} (10 Minuten gültig)", reader_home::web::new_code(&db)?);
+            Ok(())
+        }
         Some("token") => {
             println!("{}", server::token(&db)?);
             Ok(())
@@ -101,7 +106,7 @@ fn run() -> Result<()> {
         _ => {
             println!(
                 "Befehle: login | logout | sync [--every MIN] | serve [--listen ADRESSE] [--every MIN]\n\
-                 \x20        | token | status | search BEGRIFF\n\
+                 \x20        | token | pair | status | search BEGRIFF\n\
                  Config: {}",
                 Config::path()?.display()
             );

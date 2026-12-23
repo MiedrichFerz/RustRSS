@@ -1,5 +1,7 @@
 //! `reader serve`: Sync mit NewsBlur im Hintergrund plus kleine HTTP-API.
 //!
+//! Dazu kommt die Seite fürs Handy, siehe `web`.
+//!
 //! API (alle Aufrufe mit `Authorization: Bearer <token>`):
 //!   GET  /api/health
 //!   GET  /api/feeds
@@ -23,7 +25,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::SESSION_KEY;
+use crate::{web, SESSION_KEY};
 
 const TOKEN_KEY: &str = "server_token";
 /// Zufällige Kennung dieser Datenbank, siehe `SharedRules`.
@@ -47,7 +49,7 @@ pub fn token(db: &Db) -> Result<String> {
 }
 
 /// Zufallswert, der beim ersten Mal angelegt wird und dann gleich bleibt.
-fn random_once(db: &Db, key: &str) -> Result<String> {
+pub(crate) fn random_once(db: &Db, key: &str) -> Result<String> {
     if let Some(t) = db.get_kv(key)? {
         return Ok(t);
     }
@@ -115,16 +117,24 @@ fn authorized(req: &Request, token: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn handle(db: &mut Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -> Result<()> {
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    if let Some(page) = web::asset(path).filter(|_| *req.method() == Method::Get) {
+        return Ok(req.respond(page)?);
+    }
+    if path.starts_with("/web/") {
+        let reply = handle_web(db, token, &mut req, path, query, kick)
+            .unwrap_or_else(|e| web::json_reply(500, &serde_json::json!({ "error": format!("{e:#}") })));
+        return Ok(req.respond(reply)?);
+    }
     if !authorized(&req, token) {
         return Ok(req.respond(json_response(401, r#"{"error":"unauthorized"}"#.into()))?);
     }
-    let url = req.url().to_string();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
 
     let number = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name)).and_then(|v| v.parse::<i64>().ok());
 
@@ -186,6 +196,42 @@ fn handle(db: &mut Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -
     let (status, body) = result.unwrap_or_else(|e| (500, serde_json::json!({ "error": format!("{e:#}") }).to_string()));
     req.respond(json_response(status, body))?;
     Ok(())
+}
+
+/// Anfragen der Handy-Seite. Anders als bei `/api` zählt hier der Cookie, nicht der Token.
+fn handle_web(
+    db: &Db,
+    token: &str,
+    req: &mut Request,
+    path: &str,
+    query: &str,
+    kick: &mpsc::Sender<()>,
+) -> Result<web::Reply> {
+    let error = |status, text: &str| Ok(web::json_reply(status, &serde_json::json!({ "error": text })));
+    if !web::from_page(req) {
+        return error(403, "Anfrage kommt nicht von der Seite");
+    }
+    let post = *req.method() == Method::Post;
+    let mut body = String::new();
+    if post {
+        req.as_reader().take(MAX_BODY).read_to_string(&mut body)?;
+    }
+    match path {
+        "/web/login" if post => return web::login(db, token, req, &body),
+        "/web/logout" if post => return Ok(web::logout(req)),
+        _ if !web::logged_in(db, req)? => return error(401, "Nicht angemeldet"),
+        "/web/actions" if post => {
+            let Ok(items) = serde_json::from_str::<Vec<ActionItem>>(&body) else { return error(400, "Ungültige Anfrage") };
+            let n = apply_actions(db, &items)?;
+            let _ = kick.send(());
+            return Ok(web::json_reply(200, &serde_json::json!({ "applied": n })));
+        }
+        _ => {}
+    }
+    match web::data(db, req.method(), path, query)? {
+        Some(v) => Ok(web::json_reply(200, &v)),
+        None => error(404, "Nicht gefunden"),
+    }
 }
 
 fn apply_actions(db: &Db, items: &[ActionItem]) -> Result<usize> {

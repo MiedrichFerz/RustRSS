@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod server;
+pub mod web;
 
 use anyhow::{bail, Result};
 use reader_core::{Config, Db, FeedSource};

@@ -44,12 +44,13 @@ Alles außer der KI läuft auf einem LXC mit 1 Kern und 512 MB. Nur das Bauen de
 ### 3. Homeserver in Betrieb nehmen
 - [ ] Schritte aus der README, danach laufen Sync und Aufbereitung im Hintergrund
 - [ ] Erreichbar nur im Heimnetz und über Tailscale, keine Portfreigabe im Router
-- [x] Stummschalt-Regeln über den Server zwischen allen Geräten abgleichen
+- [x] Regeln für Wörter über den Server zwischen allen Geräten abgleichen
 
 ### 4. Seite fürs Handy
-- [ ] Der Server liefert eine schlanke Webseite: Überblick, Liste, Artikel, gelesen und merken
-- [ ] Einmalige Anmeldung mit dem Server-Token, danach per Cookie
-- [ ] HTTPS über `tailscale serve`, zum Startbildschirm hinzufügbar
+- [x] Der Server liefert eine schlanke Webseite: Überblick, Liste, Artikel, Blogs, Suche, gelesen und merken
+- [x] Einmalige Anmeldung mit Einmal-Code (`reader pair`) oder Server-Token, danach per Cookie
+- [x] Zum Startbildschirm hinzufügbar
+- [ ] HTTPS über `tailscale serve`
 
 ### 5. Danach
 - [ ] Volltexte auf dem Server vorab laden, je Blog einschaltbar

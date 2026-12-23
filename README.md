@@ -18,7 +18,7 @@ Was noch fehlt, steht unter [Offene Punkte](#offene-punkte).
 |---|---|
 | `core` | Datenmodell, SQLite-Cache mit FTS5-Volltextsuche, Aufbewahrung, Outbox, Sync-Logik, `trait FeedSource` |
 | `newsblur` | NewsBlur-API-Client (`impl FeedSource`) |
-| `home` | optionaler Homeserver: `reader serve` + Client + Quellenauswahl mit Rückfall |
+| `home` | optionaler Homeserver: `reader serve` + Seite fürs Handy + Client + Quellenauswahl mit Rückfall |
 | `cli` | Programm `reader`: Login, Sync, Homeserver, Status, Suche |
 | `gui` | iced-Oberfläche |
 
@@ -109,6 +109,21 @@ Proxmox-Backup des LXC enthält sie mit. `docker compose down -v` löscht sie.
 
 Dank `restart: unless-stopped` startet der Container nach einem Neustart des LXC von selbst. Der Abstand der
 Synchronisierung steht als `--every 30` (Minuten) im `Dockerfile`.
+
+### Seite fürs Handy
+Der Homeserver liefert auch eine Webseite zum Lesen am Handy: Überblick, alle Artikel, Gemerktes, Blogs und Suche.
+Artikel lassen sich dort merken und als gelesen oder ungelesen markieren, das landet auf allen Geräten und bei NewsBlur.
+Regeln für Wörter wirken mit, angelegt werden sie in der App.
+
+1. Einmal-Code auf dem Server anzeigen, er gilt 10 Minuten und für ein Gerät:
+   ```
+   docker compose exec reader reader pair
+   ```
+2. Am Handy `http://192.168.1.20:7070` öffnen (IP des LXC) und den Code eingeben. Danach bleibt das Gerät angemeldet.
+3. Im Teilen-Menü des Browsers „Zum Home-Bildschirm“ wählen, dann liegt die Seite wie eine App auf dem Handy.
+
+Unterwegs geht das über Tailscale. Den Port nicht im Router freigeben, die Verbindung ist ohne weiteren Dienst davor
+nicht verschlüsselt. Bilder lädt das Handy direkt von den Blogs. Der Knopf „Teilen“ erscheint nur über HTTPS.
 
 ### Ohne Docker
 ```
@@ -271,7 +286,7 @@ snooze_days = 3
 - [ ] Vorschau im Alltag beobachten: Reste von Werbung oder fehlenden Text als Regel ergänzen
 
 ### Verbessern
-- [ ] Lesen am Handy, siehe [PLAN.md](PLAN.md)
+- [ ] Handy-Seite: HTTPS einrichten, siehe [PLAN.md](PLAN.md)
 - [ ] Tastenbelegung überarbeiten, eventuell einstellbar machen
 - [ ] Training (Like/Dislike für Autor, Tag, Titel) aus der App an NewsBlur senden
 - [ ] Bilder dauerhaft zwischenspeichern, bisher nur für die laufende Sitzung
