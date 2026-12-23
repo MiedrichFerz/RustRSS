@@ -14,17 +14,22 @@ const DAY: i64 = 86_400;
 pub enum Period {
     Today,
     Yesterday,
+    ThreeDays,
+    Week,
     SinceLast,
 }
 
 impl Period {
-    pub const ALL: [Period; 3] = [Period::Today, Period::Yesterday, Period::SinceLast];
+    pub const ALL: [Period; 5] =
+        [Period::Today, Period::Yesterday, Period::ThreeDays, Period::Week, Period::SinceLast];
 
     pub fn label(self) -> &'static str {
         match self {
             Period::Today => "Heute",
             Period::Yesterday => "Gestern",
-            Period::SinceLast => "Seit zuletzt",
+            Period::ThreeDays => "3 Tage",
+            Period::Week => "Woche",
+            Period::SinceLast => "Zuletzt",
         }
     }
 
@@ -32,6 +37,8 @@ impl Period {
         match self {
             Period::Today => "today",
             Period::Yesterday => "yesterday",
+            Period::ThreeDays => "3days",
+            Period::Week => "week",
             Period::SinceLast => "since",
         }
     }
@@ -54,6 +61,9 @@ impl Period {
         Ok(match self {
             Period::Today => (db.day_start(0)?, None),
             Period::Yesterday => (db.day_start(1)?, Some(db.day_start(0)?)),
+            // Heute zählt mit.
+            Period::ThreeDays => (db.day_start(2)?, None),
+            Period::Week => (db.day_start(6)?, None),
             Period::SinceLast => (last_visit, None),
         })
     }
@@ -109,6 +119,8 @@ mod tests {
         assert_eq!(end, Some(today));
         // Bei der Zeitumstellung hat ein Tag 23 oder 25 Stunden.
         assert!((23 * 3600..=25 * 3600).contains(&(today - yesterday)));
+        let week = Period::Week.range(&db, 0).unwrap().0;
+        assert!((6 * DAY - 3600..=6 * DAY + 3600).contains(&(today - week)));
         assert_eq!(Period::SinceLast.range(&db, 5).unwrap(), (5, None));
     }
 }

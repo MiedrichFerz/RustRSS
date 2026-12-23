@@ -23,7 +23,7 @@ use iced::{event, font, time, window, Element, Event, Fill, Font, Subscription, 
 use pictures::{Picture, Pictures};
 use preview::{Loaded, Preview, State, PREVIEW_ID};
 use reader_core::article::{self, Block};
-use reader_core::digest::{self, short_name, teaser};
+use reader_core::digest::{self, short_name, teaser, OVERVIEW_MARGIN};
 use reader_core::text::decode_entities;
 use reader_core::{now, sync::sync, Config, Db, Feed, Sort, Story, StoryFilter, DEFAULT_LIMIT};
 use bundles::Bundles;
@@ -390,6 +390,11 @@ impl App {
         }
     }
 
+    /// Beginn und Ende des Überblicks. Ohne Zeitraum lieber nichts zeigen als alles.
+    fn overview_range(&self) -> (i64, Option<i64>) {
+        self.period.range(&self.db, self.last_visit).unwrap_or((i64::MAX, None))
+    }
+
     fn active_sort(&self) -> Sort {
         if self.searching() && self.by_relevance { Sort::Relevance } else { self.sort }
     }
@@ -410,9 +415,8 @@ impl App {
                 f.unread_only = false;
                 f.sort = Sort::Newest;
                 f.limit = OVERVIEW_LIMIT;
-                // Ohne Zeitraum lieber nichts zeigen als alles.
-                let (since, until) = self.period.range(&self.db, self.last_visit).unwrap_or((i64::MAX, None));
-                (f.since, f.until) = (Some(since), until);
+                let (since, until) = self.overview_range();
+                (f.since, f.until) = (Some(since - OVERVIEW_MARGIN), until);
             }
             Some(Nav::Focus) => f.focus_only = true,
             Some(Nav::Starred) => {
@@ -449,7 +453,8 @@ impl App {
             let (unread_only, now) = (self.is_on(Toggle::UnreadOnly), now());
             let open = |s: &Story| !s.read && s.snoozed_until.is_none_or(|t| t <= now);
             let similar = self.db.similar_ids().unwrap_or_default();
-            let topics = digest::overview(list, &similar, |s| !unread_only || open(s) || selected == Some(s.id.as_str()));
+            let keep = |s: &Story| !unread_only || open(s) || selected == Some(s.id.as_str());
+            let topics = digest::overview(list, &similar, self.overview_range().0, keep);
             self.stories = self.bundles.arrange(topics, selected);
             if self.expanded {
                 for head in self.bundles.heads(false) {
@@ -1581,7 +1586,13 @@ impl App {
         let active = self.active_sort();
         let sorts = SORTS.iter().filter(|(s, _)| *s != Sort::Relevance || self.searching());
         let sorts = if self.in_overview() {
-            row(Period::ALL.map(|p| tool(p.label(), p == self.period, Some(Message::SetPeriod(p)))))
+            row(Period::ALL.map(|p| {
+                let button = tool(p.label(), p == self.period, Some(Message::SetPeriod(p)));
+                match p {
+                    Period::SinceLast => tooltip(button, hint("Seit dem vorigen Programmstart"), tooltip::Position::Bottom).gap(6).into(),
+                    _ => button,
+                }
+            }))
         } else {
             row(sorts.map(|(s, label)| tool(label, *s == active, Some(Message::SetSort(*s)))))
         };

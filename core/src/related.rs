@@ -13,7 +13,7 @@ const UPDATE_WINDOW: i64 = 21 * DAY;
 /// Gleicher Titel auf derselben Seite, aber andere Adresse.
 const REPOST_WINDOW: i64 = 3 * DAY;
 /// Berichte zum selben Thema liegen höchstens so weit auseinander.
-const TOPIC_WINDOW: i64 = 3 * DAY;
+pub(crate) const TOPIC_WINDOW: i64 = 3 * DAY;
 /// Ab dieser Übereinstimmung (0–1) gelten Artikel als ähnlich.
 pub const SIMILAR: f32 = 0.30;
 /// So viele kennzeichnende Wörter zählen je Artikel.

@@ -203,8 +203,10 @@ den meisten Blogs zuerst. Je Thema stehen dort Überschrift, Anriss und Quellen.
 Der Knopf „+ Berichte“ neben dem Titel (Taste `G`) klappt bei allen Themen die weiteren Berichte auf, nur mit
 Überschrift, damit sie sich vergleichen lassen. Die App merkt sich das. `g` oder „+2“ klappt ein einzelnes Thema auf.
 
-- Zeitraum: heute, gestern (nach Ortszeit) oder „Seit zuletzt“, also seit dem vorigen Programmstart. Wer die App
-  innerhalb einer Stunde neu startet, bleibt beim bisherigen Zeitpunkt.
+- Zeitraum: heute, gestern, 3 Tage oder eine Woche (jeweils mit heute, nach Ortszeit) oder „Zuletzt“, also seit dem
+  vorigen Programmstart. Wer die App innerhalb einer Stunde neu startet, bleibt beim bisherigen Zeitpunkt.
+- Berichte bis drei Tage vor dem Zeitraum zählen zum Thema dazu, wenn mindestens einer aus dem Zeitraum stammt. Dieser
+  steht dann vorne.
 - Mit „Gelesenes ausblenden“ verschwindet ein Thema erst, wenn alle Berichte dazu gelesen sind. Ist die Überschrift
   grau, ist nur dieser eine Bericht gelesen.
 - Der Überblick bündelt immer, auch wenn „Themen bündeln“ in den Einstellungen aus ist.
@@ -260,7 +262,6 @@ snooze_days = 3
 - [ ] Vorschau im Alltag beobachten: Reste von Werbung oder fehlenden Text als Regel ergänzen
 
 ### Verbessern
-- [ ] Überblick: Zeiträume „3 Tage“ und „Woche“, ältere Berichte zum selben Thema mitzählen, siehe [PLAN.md](PLAN.md)
 - [ ] Lesen am Handy, siehe [PLAN.md](PLAN.md)
 - [ ] Tastenbelegung überarbeiten, eventuell einstellbar machen
 - [ ] Training (Like/Dislike für Autor, Tag, Titel) aus der App an NewsBlur senden

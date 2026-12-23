@@ -105,9 +105,18 @@ pub fn bundle(stories: Vec<Story>, similar: &HashMap<String, Vec<String>>) -> Bu
     (heads, bundles)
 }
 
+/// So weit vor dem Zeitraum eines Überblicks können Berichte zum selben Thema liegen.
+pub const OVERVIEW_MARGIN: i64 = crate::related::TOPIC_WINDOW;
+
 /// Überblick: nur Themen, über die mehrere Blogs berichten, die mit den meisten Blogs zuerst.
-/// Ein Thema fällt weg, wenn `keep` für keinen seiner Artikel gilt.
-pub fn overview(stories: Vec<Story>, similar: &HashMap<String, Vec<String>>, keep: impl Fn(&Story) -> bool) -> Bundled {
+/// Ein Thema fällt weg, wenn `keep` für keinen seiner Artikel gilt oder alle vor `since` erschienen sind.
+/// Ältere Berichte bis `OVERVIEW_MARGIN` davor sollten in `stories` stehen, sie zählen mit.
+pub fn overview(
+    stories: Vec<Story>,
+    similar: &HashMap<String, Vec<String>>,
+    since: i64,
+    keep: impl Fn(&Story) -> bool,
+) -> Bundled {
     // Für ein Thema steht der Artikel, der den meisten anderen Blogs ähnelt, bei Gleichstand der neueste.
     let feed_of: HashMap<&str, &str> = stories.iter().map(|s| (s.id.as_str(), s.feed_id.as_str())).collect();
     let blogs = |s: &Story| {
@@ -122,8 +131,20 @@ pub fn overview(stories: Vec<Story>, similar: &HashMap<String, Vec<String>>, kee
 
     let (mut heads, mut bundles) = bundle(stories, similar);
     heads.retain(|h| {
-        bundles.get(&h.id).is_some_and(|b| b.feeds.len() > 1 && std::iter::once(h).chain(&b.members).any(&keep))
+        bundles.get(&h.id).is_some_and(|b| {
+            let mut all = std::iter::once(h).chain(&b.members);
+            b.feeds.len() > 1 && all.clone().any(&keep) && all.any(|s| s.published >= since)
+        })
     });
+    // Vorne steht ein Bericht aus dem Zeitraum, nicht einer von davor.
+    for head in heads.iter_mut().filter(|h| h.published < since) {
+        let Some(mut b) = bundles.remove(&head.id) else { continue };
+        if let Some(newest) = b.members.iter_mut().max_by_key(|s| s.published) {
+            std::mem::swap(head, newest);
+            b.topic = topic(head, &b.members);
+        }
+        bundles.insert(head.id.clone(), b);
+    }
     let shown: HashSet<&str> = heads.iter().map(|h| h.id.as_str()).collect();
     bundles.retain(|id, _| shown.contains(id.as_str()));
     bundles.values_mut().for_each(|b| b.members.sort_by_key(|s| std::cmp::Reverse(s.published)));
@@ -231,11 +252,17 @@ mod tests {
         let pairs = [("m", vec!["n", "o"]), ("n", vec!["m"]), ("o", vec!["m"]), ("p", vec!["q"]), ("q", vec!["p"])];
         let pairs = pairs.into_iter().map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect())).collect();
         let ids = |list: &[Story]| list.iter().map(|s| s.id.as_str()).collect::<String>();
-        let (heads, bundles) = overview(list(), &pairs, |_| true);
+        let (heads, bundles) = overview(list(), &pairs, 0, |_| true);
         assert_eq!((ids(&heads).as_str(), bundles.len()), ("mp", 2));
         assert_eq!((ids(&bundles["m"].members).as_str(), bundles["m"].feeds.len()), ("no", 3));
         // Ganz gelesene Themen fallen weg, halb gelesene nicht.
-        let (heads, bundles) = overview(list(), &pairs, |s| !s.read);
+        let (heads, bundles) = overview(list(), &pairs, 0, |s| !s.read);
         assert_eq!((ids(&heads).as_str(), bundles.len()), ("m", 1));
+        // Ab 65: „m“ und „o“ sind älter, zählen aber mit. Vorne steht der Bericht aus dem Zeitraum.
+        let (heads, bundles) = overview(list(), &pairs, 65, |s| !s.read);
+        assert_eq!((ids(&heads).as_str(), ids(&bundles["n"].members).as_str()), ("n", "mo"));
+        assert_eq!(bundles["n"].feeds.len(), 3);
+        // Ganz vor dem Zeitraum: kein Thema.
+        assert!(overview(list(), &pairs, 75, |s| !s.read).0.is_empty());
     }
 }
