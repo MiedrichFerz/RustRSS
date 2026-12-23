@@ -6,7 +6,7 @@ use crate::now;
 use crate::source::{StateChanges, StoryState};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const SCHEMA: &str = r#"
@@ -276,6 +276,12 @@ impl Db {
         ))?;
         let rows = stmt.query_map([since], story_from_row)?.collect::<Result<_, _>>()?;
         Ok(rows)
+    }
+
+    /// Kennungen aller Artikel im Cache.
+    pub fn story_ids(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM stories")?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
     }
 
     pub fn feed_ids(&self) -> Result<Vec<String>> {

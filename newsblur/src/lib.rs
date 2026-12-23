@@ -146,6 +146,21 @@ impl FeedSource for NewsBlur {
         Ok(out)
     }
 
+    fn fetch_missing(&mut self, known: &HashSet<String>, _since: i64) -> Result<Vec<Story>> {
+        let body = self.send(|| self.http.get(format!("{BASE}/reader/unread_story_hashes")))?;
+        let missing: Vec<String> = parse_unread(&body)?.into_iter().filter(|h| !known.contains(h)).collect();
+        let mut out = Vec::new();
+        for chunk in missing.chunks(HASHES_PER_REQUEST) {
+            let mut q: Vec<(&str, &str)> = chunk.iter().map(|h| ("h", h.as_str())).collect();
+            q.push(("include_hidden", "true"));
+            let body = self.send(|| self.http.get(format!("{BASE}/reader/river_stories")).query(&q))?;
+            // Bei dieser Abfrage stimmt `read_status` nicht, laut Liste sind alle ungelesen.
+            out.extend(parse_stories(&body).into_iter().map(|s| Story { read: false, ..s }));
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Ok(out)
+    }
+
     fn fetch_state_changes(&mut self, _cursor: Option<i64>, unread: &[String]) -> Result<StateChanges> {
         let mut changes = Vec::new();
         if !unread.is_empty() {

@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use reader_core::config::HomeServer;
 use reader_core::{Feed, FeedSource, StateChanges, Story};
 use reqwest::blocking::{Client, RequestBuilder};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::server::ActionItem;
@@ -61,6 +62,23 @@ impl FeedSource for HomeClient {
     fn fetch_stories_since(&mut self, _feed_ids: &[String], since: i64) -> Result<Vec<Story>> {
         let rb = self.http.get(format!("{}/api/stories", self.base)).query(&[("since", since)]);
         Ok(self.req(rb)?.json()?)
+    }
+
+    fn fetch_missing(&mut self, known: &HashSet<String>, since: i64) -> Result<Vec<Story>> {
+        let rb = self.http.get(format!("{}/api/unread", self.base)).query(&[("since", since)]);
+        let resp = rb.bearer_auth(&self.token).send()?;
+        // Ein älterer Homeserver kennt die Abfrage noch nicht.
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let unread: Vec<String> = resp.error_for_status()?.json()?;
+        let missing: Vec<String> = unread.into_iter().filter(|id| !known.contains(id)).collect();
+        let mut out: Vec<Story> = Vec::new();
+        for ids in missing.chunks(200) {
+            let rb = self.http.post(format!("{}/api/stories", self.base)).json(ids);
+            out.extend(self.req(rb)?.json::<Vec<Story>>()?);
+        }
+        Ok(out)
     }
 
     fn fetch_state_changes(&mut self, cursor: Option<i64>, _unread: &[String]) -> Result<StateChanges> {

@@ -5,6 +5,8 @@
 //!   GET  /api/feeds
 //!   GET  /api/stories?since=<unix>
 //!   GET  /api/changes?after=<nr> gelesen/gemerkt seit dem Lesezeichen, ohne `after` alles
+//!   GET  /api/unread?since=<unix> Kennungen aller ungelesenen Artikel
+//!   POST /api/stories   ["id", ...] liefert genau diese Artikel
 //!   POST /api/actions   [{"id": "...", "action": "read|unread|star|unstar"}]
 //!
 //! Aktionen der Clients landen in der Outbox des Servers und gehen beim
@@ -126,6 +128,21 @@ fn handle(db: &Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -> Re
         }
         (Method::Get, "/api/changes") => {
             db.state_changes(number("after=")).and_then(|c| Ok((200, serde_json::to_string(&c)?)))
+        }
+        (Method::Get, "/api/unread") => db
+            .unread_between(number("since=").unwrap_or(0), i64::MAX)
+            .and_then(|ids| Ok((200, serde_json::to_string(&ids)?))),
+        (Method::Post, "/api/stories") => {
+            let mut body = String::new();
+            req.as_reader().take(MAX_BODY).read_to_string(&mut body)?;
+            match serde_json::from_str::<Vec<String>>(&body) {
+                Ok(ids) => ids
+                    .iter()
+                    .filter_map(|id| db.story(id).transpose())
+                    .collect::<Result<Vec<_>>>()
+                    .and_then(|s| Ok((200, serde_json::to_string(&s)?))),
+                Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }).to_string())),
+            }
         }
         (Method::Post, "/api/actions") => {
             let mut body = String::new();

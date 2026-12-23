@@ -95,6 +95,16 @@ fn desktop_syncs_through_homeserver_and_falls_back() {
     let r = sync(&mut laptop, src2.as_mut(), &desk_cfg).unwrap();
     assert_eq!(r.changed_states, 0, "Ruhe, wenn sich nichts ändert");
 
+    // Der Server bekommt nachträglich ältere Artikel. Ungelesene holen sich die Geräte trotzdem.
+    server_db.insert_story(&story("nachtrag", 12), false).unwrap();
+    server_db.insert_story(&story("nachtrag-gelesen", 12), true).unwrap();
+    server_db.insert_story(&story("uralt", 200), false).unwrap();
+    let r = sync(&mut desk, src.as_mut(), &desk_cfg).unwrap();
+    assert_eq!((r.new_stories, r.state_error), (1, None));
+    assert_eq!(state(&desk, "nachtrag"), (false, false));
+    assert!(desk.story("uralt").unwrap().is_none(), "würde gleich wieder aufgeräumt");
+    assert_eq!(sync(&mut desk, src.as_mut(), &desk_cfg).unwrap().new_stories, 0);
+
     // Falscher Token wird abgelehnt.
     let mut bad = desk_cfg.clone();
     bad.homeserver.as_mut().unwrap().token = "falsch".into();

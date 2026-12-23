@@ -1,5 +1,6 @@
 use crate::model::{Feed, Story};
 use anyhow::Result;
+use std::collections::HashSet;
 
 /// Gelesen- und Gemerkt-Status eines Artikels beim Backend, `None` = unbekannt.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -39,6 +40,12 @@ pub trait FeedSource {
     /// Alle Artikel (gelesen und ungelesen) der angegebenen Feeds, die seit
     /// `since` erschienen sind, neueste zuerst.
     fn fetch_stories_since(&mut self, feed_ids: &[String], since: i64) -> Result<Vec<Story>>;
+
+    /// Ungelesene Artikel ab `since`, die in `known` fehlen. Der normale Abruf reicht nicht immer
+    /// bis dorthin zurück, etwa bei der Einrichtung oder wenn ein Blog Artikel nachträgt.
+    fn fetch_missing(&mut self, _known: &HashSet<String>, _since: i64) -> Result<Vec<Story>> {
+        Ok(Vec::new())
+    }
 
     /// Auf anderen Geräten Gelesenes und Gemerktes, egal wie alt der Artikel ist.
     ///

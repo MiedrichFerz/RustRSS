@@ -97,6 +97,20 @@ pub fn sync(db: &mut Db, src: &mut dyn FeedSource, cfg: &Config) -> Result<SyncR
         }
     }
 
+    // Was älter ist, würde das Aufräumen bald wieder löschen.
+    let keep_since = started - cfg.retention.unread_days * DAY;
+    match src.fetch_missing(&db.story_ids()?, keep_since) {
+        Ok(missing) => {
+            for s in missing.iter().filter(|s| s.published >= keep_since) {
+                if db.local_state(&s.id)?.is_none() {
+                    db.insert_story(s, s.read).with_context(|| format!("Artikel {} speichern", s.id))?;
+                    report.new_stories += 1;
+                }
+            }
+        }
+        Err(e) => report.state_error = Some(format!("{e:#}")),
+    }
+
     // Näher an der Grenze ist unklar, ob ein Mensch oder das Backend den Artikel gelesen hat.
     let unread = db.unread_between(auto_read_before.saturating_add(DAY), since)?;
     let cursor_key = format!("state_cursor_{}", src.name());
