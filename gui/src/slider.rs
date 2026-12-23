@@ -7,9 +7,9 @@ use iced::widget::{container, mouse_area, Space};
 use iced::{border, gradient, mouse, padding, Animation, Color, Degrees, Element, Point, Shadow, Vector};
 use std::time::Duration;
 
-const WIDTH: f32 = 44.0;
-const HEIGHT: f32 = 22.0;
-const KNOB: f32 = 16.0;
+const WIDTH: f32 = 38.0;
+const HEIGHT: f32 = 19.0;
+const KNOB: f32 = 14.0;
 const PAD: f32 = (HEIGHT - KNOB) / 2.0;
 const TRAVEL: f32 = WIDTH - KNOB - 2.0 * PAD;
 /// Ab so vielen Pixeln gilt eine Bewegung als Ziehen statt als Klick.

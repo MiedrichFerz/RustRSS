@@ -39,6 +39,8 @@ const LIST_ID: &str = "list";
 const READER_ID: &str = "reader";
 /// So weit blättern Bild auf und Bild ab.
 const PAGE_STEP: f32 = 400.0;
+/// Abstand zwischen den Flächen und zum Fensterrand.
+const GAP: f32 = 6.0;
 const NO_FOCUS: &str = "none";
 
 const SHORTCUTS: &[(&[&str], &str)] = &[
@@ -67,6 +69,8 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
 
 const LOGO: &[u8] = include_bytes!("../assets/icon.png");
 const SETTINGS_ICON: &[u8] = include_bytes!("../assets/settings.svg");
+const READ_ICON: &[u8] = include_bytes!("../assets/read.svg");
+const UNREAD_ICON: &[u8] = include_bytes!("../assets/unread.svg");
 const SYNC_ICON: &str = include_str!("../assets/sync.svg");
 /// Dauer einer Umdrehung des Sync-Icons.
 const SYNC_TURN: Duration = Duration::from_millis(1100);
@@ -142,6 +146,8 @@ struct App {
     sync_started: Instant,
     theme: Theme,
     settings_icon: svg::Handle,
+    read_icon: svg::Handle,
+    unread_icon: svg::Handle,
     /// Ein Schieberegler je `Toggle`, er hält auch dessen Stellung.
     sliders: [Slider; Toggle::ALL.len()],
     /// Zeitpunkt des letzten Bildes, für die Animation des Schiebereglers.
@@ -240,6 +246,8 @@ impl App {
             sync_started: Instant::now(),
             theme: style::theme(),
             settings_icon: svg::Handle::from_memory(SETTINGS_ICON),
+            read_icon: svg::Handle::from_memory(READ_ICON),
+            unread_icon: svg::Handle::from_memory(UNREAD_ICON),
             sliders,
             now: Instant::now(),
             dialog: None,
@@ -300,6 +308,8 @@ impl App {
         self.load_icons();
         self.nav_idx = current
             .and_then(|k| self.nav.iter().position(|n| nav_key(n) == k))
+            // Beim Start und wenn ein Eintrag wegfällt: alle Artikel.
+            .or_else(|| self.nav.iter().position(|n| *n == Nav::All))
             .unwrap_or(0);
     }
 
@@ -991,17 +1001,17 @@ impl App {
             container(self.view_nav()).padding(8).width(270).height(Fill).style(style::panel),
             container(self.view_list()).padding(8).width(440).height(Fill).style(style::panel),
         ]
-        .spacing(10)
+        .spacing(GAP)
         .height(Fill);
-        let search = row![self.view_search(), self.view_sync_button()].spacing(10).align_y(iced::Alignment::Center);
+        let search = row![self.view_search(), self.view_sync_button()].spacing(GAP).align_y(iced::Alignment::Center);
         let body = row![
-            column![search, lists].spacing(10).width(720),
+            column![search, lists].spacing(GAP).width(270.0 + 440.0 + GAP),
             container(self.view_reader()).padding(8).width(Fill).height(Fill).style(style::panel),
         ]
-        .spacing(10)
+        .spacing(GAP)
         .height(Fill);
 
-        let main = column![body, self.view_footer()].spacing(10).padding(12);
+        let main = column![body, self.view_footer()].spacing(GAP).padding(GAP);
         if let (Some(p), Some(s)) = (&self.preview, self.selected()) {
             return stack![main, preview::view(self, p, s)].into();
         }
@@ -1055,7 +1065,7 @@ impl App {
 
     /// Untere Zeile: Schieberegler, Statusmeldung, Tastenkürzel.
     fn view_footer(&self) -> Element<'_, Message> {
-        let label = mouse_area(text("Gelesenes ausblenden").size(13).wrapping(text::Wrapping::None))
+        let label = mouse_area(text("Gelesenes ausblenden").size(12).wrapping(text::Wrapping::None))
             .on_press(Message::SetToggle(Toggle::UnreadOnly, !self.is_on(Toggle::UnreadOnly)))
             .interaction(iced::mouse::Interaction::Pointer);
         let mut status = self.status.clone();
@@ -1064,15 +1074,15 @@ impl App {
             status.push_str("inkl. ausgeblendete");
         }
         let status = text(status).size(12).color(style::DIM).wrapping(text::Wrapping::None);
-        let help = button(row![keycap("?"), text("Tastenkürzel").size(13)].spacing(8).align_y(iced::Alignment::Center))
-            .padding([4, 10])
+        let help = button(text("Tastenkürzel").size(12))
+            .padding([3, 9])
             .style(style::soft)
             .on_press(Message::Dialog(Some(Dialog::Help)));
         let gear = svg(self.settings_icon.clone())
-            .width(19)
-            .height(19)
+            .width(16)
+            .height(16)
             .style(|_, _| svg::Style { color: Some(style::ACCENT) });
-        let gear = button(gear).padding([5, 6]).style(style::soft).on_press(Message::Dialog(Some(Dialog::Settings)));
+        let gear = button(gear).padding([3, 5]).style(style::soft).on_press(Message::Dialog(Some(Dialog::Settings)));
         let gear = tooltip(gear, hint("Einstellungen (,)"), tooltip::Position::Top).gap(6);
         row![
             self.view_toggle(Toggle::UnreadOnly),
@@ -1081,7 +1091,8 @@ impl App {
             help,
             gear,
         ]
-        .spacing(10)
+        .spacing(8)
+        .padding([0, 4])
         .align_y(iced::Alignment::Center)
         .into()
     }
@@ -1132,23 +1143,17 @@ impl App {
 
     fn view_list(&self) -> Element<'_, Message> {
         let title = match self.nav.get(self.nav_idx) {
-            _ if !self.query.trim().is_empty() => "Suchergebnisse",
-            Some(Nav::Focus) => "Fokus",
-            Some(Nav::Starred) => "Gemerkt",
-            Some(Nav::Folder(f)) => f,
-            Some(Nav::Feed(f, _)) => &f.title,
-            _ => "Alle Artikel",
+            _ if self.searching() => {
+                let more = if self.stories.len() >= DEFAULT_LIMIT as usize { "+" } else { "" };
+                format!("{}{more} Treffer", self.stories.len())
+            }
+            Some(Nav::Focus) => "Fokus".into(),
+            Some(Nav::Starred) => "Gemerkt".into(),
+            Some(Nav::Folder(f)) => f.clone(),
+            Some(Nav::Feed(f, _)) => f.title.clone(),
+            _ => "Alle Artikel".into(),
         };
-        let more = if self.stories.len() >= DEFAULT_LIMIT as usize { "+" } else { "" };
-        let count = format!("{}{more} Artikel", self.stories.len());
-        let head = row![
-            container(text(title).size(17).font(BOLD).wrapping(text::Wrapping::None)).width(Fill).clip(true),
-            text(count).size(12).color(style::DIM),
-        ]
-        .spacing(10)
-        .padding([6, 12])
-        .align_y(iced::Alignment::Center);
-        let head = column![head, self.view_list_tools()].spacing(4);
+        let head = self.view_list_head(title);
 
         if self.stories.is_empty() {
             let msg = if !self.query.is_empty() {
@@ -1262,18 +1267,33 @@ impl App {
         tools.into()
     }
 
-    /// Leiste über der Artikelliste: Sortierung und Gelesen-Schalter.
-    fn view_list_tools(&self) -> Element<'_, Message> {
+    /// Titel der Ansicht, Sortierung und Gelesen-Schalter in einer Zeile.
+    fn view_list_head(&self, title: String) -> Element<'_, Message> {
+        let title = text(title).size(15).font(BOLD).wrapping(text::Wrapping::None);
         let active = self.active_sort();
         let sorts = SORTS.iter().filter(|(s, _)| *s != Sort::Relevance || self.searching());
         let sorts = row(sorts.map(|(s, label)| tool(label, *s == active, Some(Message::SetSort(*s))))).spacing(4);
-        let read = self.selected().is_some_and(|s| s.read);
-        let toggle = tool(
-            if read { "Als ungelesen" } else { "Als gelesen" },
-            false,
-            self.selected().map(|_| Message::ToggleRead),
-        );
-        row![container(sorts).width(Fill), toggle].padding([0, 6]).into()
+
+        let selected = self.selected();
+        // Der Haken macht gelesen, der Punkt wieder ungelesen – wie der Punkt in der Liste.
+        let (icon, label) = if selected.is_some_and(|s| s.read) {
+            (&self.unread_icon, "Als ungelesen markieren (m)")
+        } else {
+            (&self.read_icon, "Als gelesen markieren (m)")
+        };
+        let color = if selected.is_some() { style::ACCENT } else { style::DIM.scale_alpha(0.5) };
+        let icon = svg(icon.clone()).width(17).height(17).style(move |_, _| svg::Style { color: Some(color) });
+        let toggle = button(icon)
+            .padding([5, 6])
+            .style(style::tool(false))
+            .on_press_maybe(selected.map(|_| Message::ToggleRead));
+        let toggle = tooltip(toggle, hint(label), tooltip::Position::Bottom).gap(6);
+
+        row![container(title).width(Fill).clip(true), sorts, toggle]
+            .spacing(6)
+            .padding(iced::Padding { top: 2.0, right: 6.0, bottom: 2.0, left: 12.0 })
+            .align_y(iced::Alignment::Center)
+            .into()
     }
 
     fn feed_title(&self, id: &str) -> String {
@@ -1355,7 +1375,7 @@ fn shortcut_list() -> Element<'static, Message> {
 /// Baut die Seitenleiste. Mit `hide_empty` fehlen Blogs ohne neue Artikel (und
 /// Ordner, die dadurch leer wären), außer dem gerade geöffneten Eintrag.
 fn build_nav(feeds: &[(Feed, u32)], hide_empty: bool, current: Option<&str>) -> Vec<Nav> {
-    let mut nav = vec![Nav::All, Nav::Focus, Nav::Starred];
+    let mut nav = vec![Nav::Focus, Nav::Starred, Nav::All];
     let mut last_folder = "";
     for (feed, unread) in feeds {
         let entry = Nav::Feed(feed.clone(), *unread);
