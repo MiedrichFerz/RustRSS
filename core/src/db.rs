@@ -1,5 +1,6 @@
 use crate::config::Retention;
 use crate::model::{Feed, Story};
+use crate::mute::{Matcher, Rule};
 use crate::related::{analyze, Doc};
 use crate::now;
 use anyhow::Result;
@@ -60,6 +61,13 @@ CREATE TABLE IF NOT EXISTS similar (
     PRIMARY KEY (story_id, other_id)
 ) WITHOUT ROWID;
 
+-- Stummgeschaltete Wörter, feed_id NULL = alle Blogs.
+CREATE TABLE IF NOT EXISTS mutes (
+    id      INTEGER PRIMARY KEY,
+    text    TEXT NOT NULL,
+    feed_id TEXT
+);
+
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -111,7 +119,7 @@ pub struct StoryFilter {
     /// Nur Artikel mit positiver Bewertung.
     pub focus_only: bool,
     pub starred_only: bool,
-    /// Negativ bewertete Artikel mit anzeigen.
+    /// Negativ bewertete Artikel und stummgeschaltete mit anzeigen.
     pub show_hidden: bool,
     /// Auch überholte Fassungen aktualisierter Artikel anzeigen.
     pub show_outdated: bool,
@@ -258,6 +266,7 @@ impl Db {
             "SELECT f.id, f.title, f.folder, f.site_url, f.favicon,
                     (SELECT COUNT(*) FROM stories s
                      WHERE s.feed_id = f.id AND s.read = 0 AND s.score >= 0
+                       AND (s.muted = 0 OR s.starred = 1)
                        AND (?2 OR s.newer_id IS NULL OR s.starred = 1)
                        AND (s.snoozed_until IS NULL OR s.snoozed_until <= ?1))
              FROM feeds f
@@ -386,6 +395,9 @@ impl Db {
         } else if !f.show_hidden {
             conds.push("s.score >= 0".into());
         }
+        if !f.show_hidden {
+            conds.push("(s.muted = 0 OR s.starred = 1)".into());
+        }
         if !f.show_outdated {
             // Was ausdrücklich gemerkt ist, bleibt immer sichtbar.
             conds.push("(s.newer_id IS NULL OR s.starred = 1)".into());
@@ -467,7 +479,8 @@ impl Db {
         let ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM stories
-                 WHERE read = 0 AND published < ?1 AND (?2 IS NULL OR feed_id = ?2)",
+                 WHERE read = 0 AND published < ?1 AND (?2 IS NULL OR feed_id = ?2)
+                   AND (muted = 0 OR starred = 1)",
             )?;
             stmt.query_map(params![before, feed_id], |r| r.get(0))?.collect::<Result<_, _>>()?
         };
@@ -558,6 +571,83 @@ impl Db {
 
     // ---------- Aufbewahrung ----------
 
+    // ---------- Stummschalten ----------
+
+    /// Alle Regeln mit der Anzahl betroffener Artikel, neueste zuerst.
+    pub fn mutes(&self) -> Result<Vec<(Rule, usize)>> {
+        let mut stmt = self.conn.prepare("SELECT id, text, feed_id FROM mutes ORDER BY id DESC")?;
+        let rules: Vec<Rule> = stmt
+            .query_map([], |r| Ok(Rule { id: r.get(0)?, text: r.get(1)?, feed_id: r.get(2)? }))?
+            .collect::<Result<_, _>>()?;
+        rules.into_iter().map(|r| Ok((r.clone(), self.mute_matches(&r.text, r.feed_id.as_deref())?.len()))).collect()
+    }
+
+    /// Titel der Artikel, die eine Regel treffen würde, neueste zuerst.
+    pub fn mute_matches(&self, text: &str, feed_id: Option<&str>) -> Result<Vec<String>> {
+        let Some(m) = Matcher::new(text, feed_id) else { return Ok(Vec::new()) };
+        let mut stmt = self.conn.prepare("SELECT feed_id, title, tags FROM stories ORDER BY published DESC")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let title: String = r.get(1)?;
+            if m.matches(r.get_ref(0)?.as_str()?, &title, r.get_ref(2)?.as_str()?) {
+                out.push(title);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Legt eine Regel an. `false`, wenn es sie schon gibt oder der Text nichts Suchbares enthält.
+    pub fn add_mute(&mut self, text: &str, feed_id: Option<&str>) -> Result<bool> {
+        let text = text.trim();
+        if Matcher::new(text, feed_id).is_none() {
+            return Ok(false);
+        }
+        let n = self.conn.execute(
+            "INSERT INTO mutes(text, feed_id) SELECT ?1, ?2
+             WHERE NOT EXISTS (SELECT 1 FROM mutes WHERE text = ?1 COLLATE NOCASE AND feed_id IS ?2)",
+            params![text, feed_id],
+        )?;
+        self.apply_mutes()?;
+        Ok(n > 0)
+    }
+
+    pub fn remove_mute(&mut self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM mutes WHERE id = ?1", [id])?;
+        self.apply_mutes()
+    }
+
+    /// Wendet die Regeln auf alle Artikel an, nach Änderungen und nach jedem Sync.
+    /// Der Gelesen-Status bleibt unberührt, so lässt sich jede Regel folgenlos zurücknehmen.
+    pub fn apply_mutes(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("SELECT text, feed_id FROM mutes")?;
+            let rules: Vec<Matcher> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter_map(|(text, feed)| Matcher::new(&text, feed.as_deref()))
+                .collect();
+            let mut changed = Vec::new();
+            let mut stmt = tx.prepare("SELECT rowid, feed_id, title, tags, muted FROM stories")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (feed, title, tags) = (r.get_ref(1)?.as_str()?, r.get_ref(2)?.as_str()?, r.get_ref(3)?.as_str()?);
+                let muted = rules.iter().any(|m| m.matches(feed, title, tags));
+                if muted != r.get::<_, bool>(4)? {
+                    changed.push((r.get::<_, i64>(0)?, muted));
+                }
+            }
+            let mut stmt = tx.prepare("UPDATE stories SET muted = ?2 WHERE rowid = ?1")?;
+            for (rowid, muted) in changed {
+                stmt.execute(params![rowid, muted])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // ---------- Volltext ----------
 
     /// Von der Webseite nachgeladener Artikel, bereinigtes HTML.
@@ -611,7 +701,7 @@ impl Db {
     pub fn similar(&self, id: &str) -> Result<Vec<Story>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {STORY_COLS} FROM similar x JOIN stories s ON s.id = x.other_id
-             WHERE x.story_id = ?1 AND s.score >= 0 ORDER BY x.score DESC"
+             WHERE x.story_id = ?1 AND s.score >= 0 AND s.muted = 0 ORDER BY x.score DESC"
         ))?;
         Ok(stmt.query_map([id], story_from_row)?.collect::<Result<_, _>>()?)
     }
@@ -620,13 +710,24 @@ impl Db {
     pub fn similar_counts(&self) -> Result<HashMap<String, u32>> {
         self.counts(
             "SELECT x.story_id, COUNT(*) FROM similar x JOIN stories s ON s.id = x.other_id
-             WHERE s.score >= 0 GROUP BY x.story_id",
+             WHERE s.score >= 0 AND s.muted = 0 GROUP BY x.story_id",
         )
     }
 
     /// Anzahl überholter Fassungen je aktuellem Artikel.
     pub fn outdated_counts(&self) -> Result<HashMap<String, u32>> {
         self.counts("SELECT newer_id, COUNT(*) FROM stories WHERE newer_id IS NOT NULL GROUP BY newer_id")
+    }
+
+    /// Zu jedem Artikel die IDs ähnlicher Artikel anderer Blogs.
+    pub fn similar_ids(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut stmt = self.conn.prepare("SELECT story_id, other_id FROM similar ORDER BY score DESC")?;
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            out.entry(r.get(0)?).or_default().push(r.get(1)?);
+        }
+        Ok(out)
     }
 
     fn counts(&self, sql: &str) -> Result<HashMap<String, u32>> {
@@ -679,6 +780,14 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch(&format!(
             "BEGIN IMMEDIATE; ALTER TABLE stories ADD COLUMN full_text TEXT; {TRIGGERS} COMMIT;"
         ))?;
+    }
+    let has_muted: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('stories') WHERE name = 'muted'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_muted {
+        conn.execute_batch("ALTER TABLE stories ADD COLUMN muted INTEGER NOT NULL DEFAULT 0")?;
     }
     Ok(())
 }
@@ -787,6 +896,35 @@ mod tests {
         db.update_story_content(&Story { content: "Neufassung".into(), ..s }, false).unwrap();
         assert_eq!(db.full_text("1").unwrap(), None);
         assert_eq!((hits("lithiumschwefel"), hits("neufassung")), (0, 1));
+    }
+
+    #[test]
+    fn muted_stories_disappear_and_come_back() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = Feed { id: "1".into(), title: "x".into(), folder: "".into(), site_url: "".into(), favicon: "".into() };
+        db.replace_feeds(&[f]).unwrap();
+        for (id, title) in [("ad", "Anzeige: Lego"), ("star", "Anzeige: Gemerkt"), ("ok", "Neue Grafikkarte")] {
+            db.insert_story(&Story { starred: id == "star", ..story(id, title, now()) }, false).unwrap();
+        }
+        let ids = |db: &Db, show_hidden| {
+            let list = db.stories(&StoryFilter { show_hidden, ..Default::default() }).unwrap();
+            let mut ids: Vec<_> = list.into_iter().map(|s| s.id).collect();
+            ids.sort();
+            ids
+        };
+        assert!(db.add_mute(" Anzeige: ", None).unwrap());
+        assert!(!db.add_mute("anzeige:", None).unwrap(), "doppelte Regel");
+        assert!(!db.add_mute(":", None).unwrap());
+        assert_eq!(ids(&db, false), ["ok", "star"]);
+        assert_eq!(ids(&db, true).len(), 3);
+        assert_eq!(db.feeds_with_unread(false).unwrap()[0].1, 2);
+        let rules = db.mutes().unwrap();
+        assert_eq!((rules.len(), rules[0].1), (1, 2));
+        // „Alles gelesen“ lässt Ausgeblendetes in Ruhe.
+        assert_eq!(db.mark_all_read(None, now() + 10).unwrap(), 2);
+        db.remove_mute(rules[0].0.id).unwrap();
+        assert_eq!(ids(&db, false).len(), 3);
+        assert!(!db.story("ad").unwrap().unwrap().read);
     }
 
     #[test]

@@ -136,8 +136,11 @@ den Port ins Internet freizugeben.
 | Leertaste | Vorschau mit dem kompletten Artikel öffnen / schließen |
 | Bild ↓ / Bild ↑ | im Artikel blättern |
 | `m` | gelesen / ungelesen umschalten |
+| `M` | alle Artikel des gebündelten Themas als gelesen |
+| `g` | gebündeltes Thema auf-/zuklappen (auch über „+2“ in der Zeile) |
 | `s` | merken |
 | `z` | aufschieben (Standard 3 Tage) |
+| `x` | Wörter stummschalten (auch über „Stumm“ über dem Artikel) |
 | `c` | Link des Artikels kopieren (weitere Ziele unter „Teilen“ über dem Artikel) |
 | `+` / `-` | Schrift im Artikel größer / kleiner |
 | `b` | Bilder ein-/ausschalten (ausgeschaltet wird nichts von fremden Servern geladen) |
@@ -145,7 +148,7 @@ den Port ins Internet freizugeben.
 | `t` | Sortierung wechseln: neueste, älteste, nach Blog |
 | `/` | Suche, Enter springt zum ersten Treffer, Esc oder das × im Feld leert die Suche |
 | `u` | gelesene Artikel und Blogs ohne neue Artikel aus-/einblenden (auch als Schieberegler unten links) |
-| `h` | negativ trainierte Artikel ein-/ausblenden |
+| `h` | negativ trainierte und stummgeschaltete Artikel ein-/ausblenden |
 | `A` `A` | alles in der Ansicht als gelesen (zweimal drücken) |
 | `r` | jetzt synchronisieren |
 | `,` | Einstellungen (auch über das Zahnrad unten rechts) |
@@ -175,8 +178,21 @@ Nach jedem Sync vergleicht die App alle Artikel im Cache. Das läuft komplett lo
 - **Ähnliche Artikel:** Berichten andere Blogs innerhalb von drei Tagen über dasselbe Thema, zeigt die Liste „≈ 2“.
   Über dem Artikel lassen sie sich aufklappen, öffnen und zusammen als gelesen markieren. Verglichen werden Wörter,
   nicht Bedeutungen: Einzelne falsche oder fehlende Treffer sind normal.
+- **Gebündelte Themen:** Sind mehrere dieser Berichte in der Liste, steht dort nur der erste, mit dem Thema in Orange
+  und „+2“ für die weiteren. Beim Suchen, in „Gemerkt“ und bei der Sortierung „Nach Blog“ wird nicht gebündelt.
 
-Beides lässt sich in den Einstellungen abschalten. Die Schwelle steht als `SIMILAR` in `core/src/related.rs`.
+Alles drei lässt sich in den Einstellungen abschalten. Die Schwelle steht als `SIMILAR` in `core/src/related.rs`.
+
+## Stummschalten
+
+`x` öffnet das Fenster zum Stummschalten. Es schlägt Wörter aus dem offenen Artikel vor und zeigt vorab, welche
+Artikel die Regel trifft. Verwalten lassen sich die Regeln dort oder über die Einstellungen.
+
+- Gesucht wird in Titel und Schlagwörtern, wahlweise in allen Blogs oder nur in einem.
+- Ein Wort trifft auch längere Wörter, die damit anfangen („Auto“ → „Autos“). Bis drei Zeichen zählt nur das ganze
+  Wort („KI“ trifft „KI-Modell“, aber nicht „Kino“).
+- Stummgeschaltetes verschwindet nur aus den Listen und bleibt ungelesen. Ohne die Regel ist es wieder da.
+- Gemerkte Artikel bleiben sichtbar. Die Regeln gelten bisher nur auf dem Gerät, auf dem sie angelegt wurden.
 
 ## Cache und Aufbewahrung
 Der lokale Cache entscheidet über „gelesen“. Artikel, die NewsBlur nach ~14 Tagen
@@ -208,7 +224,7 @@ snooze_days = 3
 - [ ] Prüfen: Artikel kommen an, „gelesen“ und „gemerkt“ landen bei NewsBlur
 - [ ] Prüfen: Server ausschalten, der Desktop synchronisiert direkt weiter
 - [ ] Backup des LXC einrichten
-- [ ] Optional: Zugriff von unterwegs per VPN
+- [ ] Zugriff von unterwegs über Tailscale prüfen
 
 ### Testen
 - [ ] App auf dem Mac bauen und durchprobieren
@@ -216,6 +232,7 @@ snooze_days = 3
 - [ ] Vorschau im Alltag beobachten: Reste von Werbung oder fehlenden Text als Regel ergänzen
 
 ### Verbessern
+- [ ] Tagesüberblick und Lesen am Handy, siehe [PLAN.md](PLAN.md)
 - [ ] Tastenbelegung überarbeiten, eventuell einstellbar machen
 - [ ] Training (Like/Dislike für Autor, Tag, Titel) aus der App an NewsBlur senden
 - [ ] Bilder dauerhaft zwischenspeichern, bisher nur für die laufende Sitzung

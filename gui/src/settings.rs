@@ -1,6 +1,6 @@
 //! Einstellungen: Schalter, Werte und der Dialog dazu.
 
-use crate::{keycap_button, slim, style, App, Message, BOLD};
+use crate::{keycap_button, slim, style, tool, App, Dialog, Message, BOLD};
 use iced::widget::{column, container, row, scrollable, text, Space};
 use iced::{Alignment, Element, Fill};
 use reader_core::Config;
@@ -12,12 +12,19 @@ pub enum Toggle {
     Pictures,
     HideOutdated,
     Similar,
+    Bundle,
     KeepStarred,
 }
 
 impl Toggle {
-    pub const ALL: [Toggle; 5] =
-        [Toggle::UnreadOnly, Toggle::Pictures, Toggle::HideOutdated, Toggle::Similar, Toggle::KeepStarred];
+    pub const ALL: [Toggle; 6] = [
+        Toggle::UnreadOnly,
+        Toggle::Pictures,
+        Toggle::HideOutdated,
+        Toggle::Similar,
+        Toggle::Bundle,
+        Toggle::KeepStarred,
+    ];
 
     /// Schlüssel in der Datenbank; `None` = steht in der Config-Datei.
     pub fn key(self) -> Option<&'static str> {
@@ -26,6 +33,7 @@ impl Toggle {
             Toggle::Pictures => Some("gui_pictures"),
             Toggle::HideOutdated => Some("gui_hide_outdated"),
             Toggle::Similar => Some("gui_similar"),
+            Toggle::Bundle => Some("gui_bundle"),
             Toggle::KeepStarred => None,
         }
     }
@@ -94,13 +102,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
     let font_size = stepper(app.font_size.to_string(), app.font_step(-1), app.font_step(1));
     let path = Config::path().map(|p| p.display().to_string()).unwrap_or_default();
+    let manage_mutes = tool("Verwalten", false, Some(Message::Dialog(Some(Dialog::Mute))));
     let content = column![
         section("Artikel"),
         toggle(Toggle::HideOutdated, "Doppelte ausblenden", "Zeigt von aktualisierten Artikeln nur die neueste Fassung"),
         toggle(Toggle::Similar, "Ähnliche Artikel anzeigen", "Findet Berichte anderer Blogs zum selben Thema"),
+        toggle(Toggle::Bundle, "Themen bündeln", "Mehrere Berichte zum selben Thema stehen in einer Zeile"),
         toggle(Toggle::UnreadOnly, "Gelesenes ausblenden", "Auch Blogs ohne neue Artikel verschwinden"),
         toggle(Toggle::Pictures, "Bilder laden", "Ausgeschaltet stehen dort nur Links"),
         line("Schriftgröße", "Für den Text im Lesebereich", font_size),
+        line("Stummgeschaltete Wörter", "Blendet passende Artikel aus", manage_mutes),
         section("Synchronisierung"),
         number(Number::SyncInterval, "Automatisch alle", "Solange die App läuft"),
         number(Number::SnoozeDays, "Aufschieben um", "So lange verschwindet ein aufgeschobener Artikel"),

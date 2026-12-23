@@ -7,7 +7,8 @@
 //!    gelesene wie ungelesene, damit Artikel, die das Backend nach ein paar
 //!    Wochen von selbst als gelesen markiert, lokal ungelesen bleiben.
 //! 4. Aufräumen nach den Aufbewahrungsregeln.
-//! 5. Doppelte und ähnliche Artikel suchen.
+//! 5. Stummgeschaltetes ausblenden.
+//! 6. Doppelte und ähnliche Artikel suchen.
 
 use crate::config::Config;
 use crate::db::{Action, Db};
@@ -81,6 +82,7 @@ pub fn sync(db: &mut Db, src: &mut dyn FeedSource, cfg: &Config) -> Result<SyncR
     }
 
     report.removed_stories = db.cleanup(&cfg.retention).context("Aufräumen")?;
+    db.apply_mutes().context("Stummschalten")?;
     db.update_relations().context("Doppelte und ähnliche Artikel suchen")?;
     db.set_kv(LAST_SYNC, &started.to_string())?;
     Ok(report)

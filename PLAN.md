@@ -1,0 +1,54 @@
+# Plan: Themen bündeln, Tagesüberblick, Lesen am Handy
+
+## Grundsatz
+Bündeln und Tagesüberblick rechnet der gemeinsame Kern (`core`). Die App kann damit alles auch ohne
+Homeserver. Der Server übernimmt, was rund um die Uhr laufen soll, und liefert die Seite fürs Handy.
+
+## Aufwand
+Gemessen auf dem Entwicklungs-PC mit einem echten Cache (1.490 Artikel, rund 140 neue am Tag):
+
+| Schritt | Aufwand |
+|---|---|
+| Doppelte und ähnliche Artikel suchen | 0,05 s je Sync, bei zehnfacher Menge 0,5 s |
+| Stummschalten anwenden | 0,007 s je Sync |
+| Arbeitsspeicher | unter 100 MB, auch bei zehnfacher Menge |
+| Datenbank | 5 MB |
+
+Geschätzt, noch nicht gemessen:
+
+| Schritt | Aufwand |
+|---|---|
+| Volltexte vorab laden | rund 140 Seitenaufrufe am Tag, über den Tag verteilt; Datenbank bis etwa 150 MB |
+| KI-Zusammenfassung mit lokalem Modell | 3–6 GB Arbeitsspeicher, ohne Grafikkarte einige Minuten Volllast am Tag |
+
+Alles außer der KI läuft auf einem LXC mit 1 Kern und 512 MB. Nur das Bauen des Images braucht mehr
+(etwa 2 GB), es kann auch auf einem anderen Rechner passieren.
+
+## Schritte
+
+### 1. Bündeln in der Liste
+- [x] Ähnliche Artikel zu einem Eintrag zusammenfassen, mit Thema und Zahl der weiteren Berichte
+- [x] Aufklappen per Klick und Taste, das ganze Thema auf einmal als gelesen markieren
+- [x] Kurzname des Blogs links, Anriss als Mini-Zusammenfassung unter dem Titel
+- [x] In den Einstellungen abschaltbar
+- [x] Keine Ketten: Alle Artikel müssen dem ersten direkt ähneln
+
+### 2. Tagesüberblick
+- [ ] Neuer Eintrag „Überblick“ in der Seitenleiste, für heute, gestern oder seit dem letzten Öffnen
+- [ ] Sortiert danach, wie viele Blogs berichten
+- [ ] Je Thema Überschrift, Anriss und Quellen, ohne KI
+
+### 3. Homeserver in Betrieb nehmen
+- [ ] Schritte aus der README, danach laufen Sync und Aufbereitung im Hintergrund
+- [ ] Erreichbar nur im Heimnetz und über Tailscale, keine Portfreigabe im Router
+- [ ] Stummschalt-Regeln über den Server zwischen allen Geräten abgleichen (bisher gelten sie je Gerät)
+
+### 4. Seite fürs Handy
+- [ ] Der Server liefert eine schlanke Webseite: Überblick, Liste, Artikel, gelesen und merken
+- [ ] Einmalige Anmeldung mit dem Server-Token, danach per Cookie
+- [ ] HTTPS über `tailscale serve`, zum Startbildschirm hinzufügbar
+
+### 5. Danach
+- [ ] Volltexte auf dem Server vorab laden, je Blog einschaltbar
+- [ ] Optional: ein Satz per KI statt des Anrisses, zuerst nur für gebündelte Themen, nachts auf dem Server
+- [ ] Vorher testen: Qualität und Rechenzeit eines kleinen Modells an echten Themen, mit Obergrenze pro Nacht

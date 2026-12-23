@@ -1,0 +1,182 @@
+//! Aufbereitung für die Artikelliste: Kurznamen, Anriss, Bündel zum selben Thema.
+
+use crate::model::Story;
+use crate::related::{plain_text, terms};
+use crate::text::decode_entities;
+use std::collections::{HashMap, HashSet};
+
+/// So lang darf ein Blogname neben dem Artikel sein.
+const NAME_LEN: usize = 12;
+const TEASER_LEN: usize = 180;
+/// Ein Thema besteht aus höchstens so vielen Wörtern.
+const TOPIC_WORDS: usize = 3;
+/// Wörter, die in einem Blognamen nichts aussagen.
+const FILLER: &[&str] = &["news", "online", "blog", "blogs", "feed", "rss", "der", "die", "das", "the"];
+
+/// Kürzt einen Blognamen: „heise online News“ → „heise“, „PCGameshardware: Computer“ → „PCG“.
+pub fn short_name(title: &str) -> String {
+    let title = decode_entities(title);
+    let name = [" - ", " – ", " — ", " | ", ": "].iter().fold(title.as_str(), |t, sep| t.split(sep).next().unwrap_or(t));
+    let name = name.trim();
+    let name = [".de", ".com", ".net", ".org", ".at", ".ch"].iter().find_map(|tld| name.strip_suffix(tld)).unwrap_or(name);
+    let all: Vec<&str> = name.split_whitespace().collect();
+    let mut words: Vec<&str> = all.iter().copied().filter(|w| !FILLER.contains(&w.to_lowercase().as_str())).collect();
+    if words.is_empty() {
+        words = all;
+    }
+    let mut short = String::new();
+    for word in &words {
+        let space = usize::from(!short.is_empty());
+        if short.chars().count() + space + word.chars().count() > NAME_LEN {
+            break;
+        }
+        if space == 1 {
+            short.push(' ');
+        }
+        short.push_str(word);
+    }
+    if !short.is_empty() {
+        return short;
+    }
+    let word = words.first().copied().unwrap_or_default();
+    let capitals: String = word.chars().filter(|c| c.is_uppercase()).collect();
+    if (3..=5).contains(&capitals.chars().count()) {
+        return capitals;
+    }
+    word.chars().take(NAME_LEN - 1).chain(['…']).collect()
+}
+
+/// Textanfang als Mini-Zusammenfassung, ohne wiederholten Titel. Leer, wenn der Feed keinen Text liefert.
+pub fn teaser(title: &str, content: &str) -> String {
+    let tidy = |s: &str| s.replace(['\u{ad}', '\u{200b}'], "").split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = tidy(&plain_text(content));
+    let title = tidy(&decode_entities(title));
+    // „Titel sind schnell gemacht“ ist ein Satz, da gehört der Titel dazu.
+    let repeated = |rest: &&str| !title.is_empty() && !rest.trim_start().starts_with(char::is_lowercase);
+    let text = text.strip_prefix(&title).filter(repeated).unwrap_or(&text);
+    let text = text.trim_start_matches(|c: char| !c.is_alphanumeric() && !"„“\"»«(".contains(c));
+    match text.char_indices().nth(TEASER_LEN) {
+        None => text.to_string(),
+        Some((end, _)) => {
+            let cut = text[..end].rfind(' ').unwrap_or(end);
+            format!("{} …", text[..cut].trim_end_matches([',', ';', ':', ' ']))
+        }
+    }
+}
+
+/// Mehrere Artikel zum selben Thema.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bundle {
+    /// Wörter, die in mehreren Titeln vorkommen, z. B. „Telekom · KI-Gigafabrik“.
+    pub topic: String,
+    /// Die weiteren Artikel, ohne den ersten.
+    pub members: Vec<Story>,
+}
+
+/// Fasst Artikel zum selben Thema zusammen. Der erste in der Liste steht für das Bündel, die
+/// anderen müssen ihm direkt ähneln – so entstehen keine Ketten über mehrere Themen.
+/// Gibt die verbleibende Liste und die Bündel je ID des ersten Artikels zurück.
+pub fn bundle(stories: Vec<Story>, similar: &HashMap<String, Vec<String>>) -> (Vec<Story>, HashMap<String, Bundle>) {
+    let index: HashMap<String, usize> = stories.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+    let mut rest: Vec<Option<Story>> = stories.into_iter().map(Some).collect();
+    let mut heads = Vec::new();
+    let mut bundles = HashMap::new();
+    for i in 0..rest.len() {
+        let Some(head) = rest[i].take() else { continue };
+        let others = similar.get(&head.id).into_iter().flatten();
+        let mut found: Vec<usize> = others.filter_map(|id| index.get(id).copied()).collect();
+        found.sort_unstable();
+        let members: Vec<Story> = found.into_iter().filter_map(|j| rest[j].take()).collect();
+        if !members.is_empty() {
+            bundles.insert(head.id.clone(), Bundle { topic: topic(&head, &members), members });
+        }
+        heads.push(head);
+    }
+    (heads, bundles)
+}
+
+/// Wörter aus dem Titel des ersten Artikels, die auch in anderen Titeln stehen, häufigste zuerst.
+fn topic(head: &Story, members: &[Story]) -> String {
+    let title = |s: &Story| decode_entities(&s.title).replace('\u{ad}', "");
+    let others: Vec<HashSet<String>> = members.iter().map(|s| terms(&title(s)).collect()).collect();
+    let head = title(head);
+    let mut seen = HashSet::new();
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    for word in head.split_whitespace() {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let own: Vec<String> = terms(word).collect();
+        let hits = own.iter().map(|t| others.iter().filter(|o| o.contains(t)).count()).max().unwrap_or(0);
+        // Nur Hauptwörter, Namen und Zahlen taugen als Thema.
+        let telling = word.chars().next().is_some_and(|c| c.is_uppercase() || c.is_numeric());
+        if hits > 0 && telling && own.into_iter().all(|t| seen.insert(t)) {
+            words.push((hits, word));
+        }
+    }
+    words.sort_by_key(|(hits, _)| std::cmp::Reverse(*hits));
+    words.iter().take(TOPIC_WORDS).map(|(_, w)| *w).collect::<Vec<_>>().join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn story(id: &str, title: &str) -> Story {
+        Story {
+            id: id.into(),
+            feed_id: id.into(),
+            title: title.into(),
+            author: String::new(),
+            url: String::new(),
+            content: String::new(),
+            tags: vec![],
+            published: 0,
+            score: 0,
+            read: false,
+            starred: false,
+            snoozed_until: None,
+        }
+    }
+
+    #[test]
+    fn shortens_blog_names() {
+        for (long, short) in [
+            ("Golem.de", "Golem"),
+            ("heise online News", "heise"),
+            ("Caschys Blog", "Caschys"),
+            ("ComputerBase", "ComputerBase"),
+            ("PCGameshardware: Computer, IT-Technik", "PCG"),
+            ("GameStar - News", "GameStar"),
+            ("News", "News"),
+            ("Donaudampfschifffahrt", "Donaudampfs…"),
+        ] {
+            assert_eq!(short_name(long), short);
+        }
+    }
+
+    #[test]
+    fn teaser_is_plain_and_skips_title() {
+        assert_eq!(teaser("Neuer Mac", "<h1>Neuer Mac</h1><p>Apple hat&nbsp;ihn vor\u{ad}gestellt.</p>"), "Apple hat ihn vorgestellt.");
+        assert_eq!(teaser("Bällchen", "Bällchen sind schnell gemacht."), "Bällchen sind schnell gemacht.");
+        assert_eq!(teaser("A", ""), "");
+        let long = teaser("A", &"Wort ".repeat(100));
+        assert!(long.ends_with("Wort …") && long.chars().count() <= TEASER_LEN + 2, "{long}");
+    }
+
+    #[test]
+    fn bundles_without_chains() {
+        let stories = vec![
+            story("a", "Telekom plant KI-Gigafabrik in Bayern"),
+            story("x", "Anderes Thema"),
+            story("b", "KI-Gigafabrik: Telekom baut bei Schweinfurt"),
+            story("c", "Schweinfurt feiert"),
+        ];
+        // a–b und b–c ähneln sich, a–c nicht.
+        let pairs = [("a", vec!["b"]), ("b", vec!["a", "c"]), ("c", vec!["b"])];
+        let pairs = pairs.into_iter().map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect())).collect();
+        let (heads, bundles) = bundle(stories, &pairs);
+        assert_eq!(heads.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "x", "c"]);
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles["a"].members[0].id, "b");
+        assert_eq!(bundles["a"].topic, "Telekom · KI-Gigafabrik");
+    }
+}

@@ -2,6 +2,8 @@
 //! Komplett per Tastatur bedienbar (siehe `SHORTCUTS`).
 
 mod article_view;
+mod bundles;
+mod mute;
 mod pictures;
 mod preview;
 mod settings;
@@ -16,12 +18,14 @@ use iced::time::Instant;
 use iced::widget::{
     button, column, container, image, mouse_area, opaque, row, scrollable, stack, svg, text, text_input, tooltip, Space,
 };
-use iced::{font, time, window, Element, Fill, Font, Subscription, Task, Theme};
+use iced::{event, font, time, window, Element, Event, Fill, Font, Subscription, Task, Theme};
 use pictures::{Picture, Pictures};
 use preview::{Loaded, Preview, State, PREVIEW_ID};
 use reader_core::article::{self, Block};
+use reader_core::digest::{short_name, teaser};
 use reader_core::text::decode_entities;
 use reader_core::{now, sync::sync, Config, Db, Feed, Sort, Story, StoryFilter, DEFAULT_LIMIT};
+use bundles::Bundles;
 use std::collections::HashMap;
 use reader_newsblur::NewsBlur;
 use std::time::Duration;
@@ -41,6 +45,8 @@ const READER_ID: &str = "reader";
 const PAGE_STEP: f32 = 400.0;
 /// Abstand zwischen den Flächen und zum Fensterrand.
 const GAP: f32 = 6.0;
+const NAV_WIDTH: f32 = 235.0;
+const LIST_WIDTH: f32 = 540.0;
 const NO_FOCUS: &str = "none";
 
 const SHORTCUTS: &[(&[&str], &str)] = &[
@@ -50,15 +56,18 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["Bild ↓", "Bild ↑"], "im Artikel blättern"),
     (&["o", "Enter"], "im Browser öffnen"),
     (&["m"], "gelesen / ungelesen"),
+    (&["M"], "ganzes Thema als gelesen markieren"),
+    (&["g"], "gebündeltes Thema auf- / zuklappen"),
     (&["s"], "merken"),
     (&["z"], "aufschieben"),
+    (&["x"], "Wörter stummschalten"),
     (&["c"], "Link kopieren"),
     (&["+", "-"], "Schrift größer / kleiner"),
     (&["b"], "Bilder ein- / ausschalten"),
     (&["t"], "Sortierung wechseln"),
     (&["A", "A"], "alles in der Ansicht als gelesen markieren"),
     (&["u"], "Gelesenes aus- / einblenden"),
-    (&["h"], "negativ trainierte Artikel zeigen / verstecken"),
+    (&["h"], "ausgeblendete Artikel zeigen / verstecken"),
     (&["/"], "suchen"),
     (&["Esc"], "Suche leeren"),
     (&["r"], "synchronisieren"),
@@ -112,6 +121,7 @@ struct LoginForm {
 enum Dialog {
     Help,
     Settings,
+    Mute,
 }
 
 enum Screen {
@@ -128,6 +138,9 @@ struct App {
     nav: Vec<Nav>,
     nav_idx: usize,
     stories: Vec<Story>,
+    bundles: Bundles,
+    /// Mini-Zusammenfassungen nach Artikel-ID.
+    teasers: HashMap<String, String>,
     sel: Option<usize>,
     /// Der offene Artikel, zerlegt in Bausteine.
     article: Vec<Block>,
@@ -153,6 +166,7 @@ struct App {
     /// Zeitpunkt des letzten Bildes, für die Animation des Schiebereglers.
     now: Instant,
     dialog: Option<Dialog>,
+    mute: mute::Form,
     /// Schnellvorschau mit dem kompletten Artikel.
     preview: Option<Preview>,
     /// Artikel anderer Blogs zum Thema des offenen Artikels.
@@ -182,9 +196,11 @@ enum Message {
     SetNumber(Number, bool),
     Frame(Instant),
     Dialog(Option<Dialog>),
+    Mute(mute::Event),
     OpenPreview,
     ClosePreview,
     PreviewLoaded(String, Result<Loaded, String>),
+    ToggleBundle(String),
     ToggleSimilar,
     OpenSimilar(usize),
     MarkSimilarRead,
@@ -230,6 +246,8 @@ impl App {
             nav: Vec::new(),
             nav_idx: 0,
             stories: Vec::new(),
+            bundles: Bundles::default(),
+            teasers: HashMap::new(),
             sel: None,
             article: Vec::new(),
             pictures: Pictures::new(),
@@ -251,6 +269,7 @@ impl App {
             sliders,
             now: Instant::now(),
             dialog: None,
+            mute: mute::Form::default(),
             preview: None,
             similar: Vec::new(),
             show_similar: false,
@@ -275,6 +294,14 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![keyboard::listen().map(Message::Key)];
+        if self.dialog == Some(Dialog::Mute) {
+            // Im Eingabefeld nähme Esc sonst nur den Fokus weg.
+            subs.push(event::listen_with(|e, status, _| match e {
+                Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. })
+                    if status == event::Status::Captured => Some(Message::Dialog(None)),
+                _ => None,
+            }));
+        }
         let minutes = self.cfg.sync.interval_minutes;
         if minutes > 0 && matches!(self.screen, Screen::Main) {
             subs.push(time::every(Duration::from_secs(minutes * 60)).map(|_| Message::Sync));
@@ -347,13 +374,67 @@ impl App {
     fn reload_stories(&mut self) {
         let selected_id = self.sel.and_then(|i| self.stories.get(i)).map(|s| s.id.clone());
         match self.db.stories(&self.filter()) {
-            Ok(list) => self.stories = list,
+            Ok(list) => self.arrange(list, selected_id.as_deref()),
             Err(e) => self.status = format!("Fehler beim Laden: {e}"),
         }
         self.sel = selected_id.and_then(|id| self.stories.iter().position(|s| s.id == id));
         if self.sel.is_none() {
             self.article.clear();
         }
+    }
+
+    /// Übernimmt eine geladene Liste: Mini-Zusammenfassungen und gebündelte Themen.
+    fn arrange(&mut self, list: Vec<Story>, selected: Option<&str>) {
+        for s in &list {
+            if !self.teasers.contains_key(&s.id) {
+                self.teasers.insert(s.id.clone(), teaser(&s.title, &s.content));
+            }
+        }
+        // Beim Suchen und bei „Nach Blog“ zählt die Reihenfolge, nicht das Thema.
+        let bundle = self.is_on(Toggle::Bundle) && !self.searching() && self.sort != Sort::Feed;
+        if !bundle || self.nav.get(self.nav_idx) == Some(&Nav::Starred) {
+            self.bundles.clear();
+            self.stories = list;
+            return;
+        }
+        let similar = self.db.similar_ids().unwrap_or_default();
+        self.stories = self.bundles.arrange(list, &similar, selected);
+    }
+
+    /// Klappt das Bündel des gewählten oder angeklickten Artikels auf oder zu.
+    fn toggle_bundle(&mut self, id: &str) {
+        let selected = self.selected().map(|s| s.id.clone());
+        let head = self.bundles.head(id).map(String::from);
+        if !self.bundles.toggle(id, &mut self.stories) {
+            return;
+        }
+        let find = |id: &str| self.stories.iter().position(|s| s.id == id);
+        let had_selection = selected.is_some();
+        self.sel = selected.and_then(|id| find(&id));
+        if had_selection && self.sel.is_none() && let Some(pos) = head.and_then(|h| find(&h)) {
+            // Der offene Artikel ist mit zugeklappt: weiter mit dem ersten des Bündels.
+            self.show_story(pos);
+        }
+    }
+
+    /// Markiert alle Artikel zum Thema des gewählten Artikels als gelesen.
+    fn mark_bundle_read(&mut self) {
+        let Some(id) = self.selected().map(|s| s.id.clone()) else { return };
+        let Some(head) = self.bundles.head(&id).map(String::from) else {
+            self.status = "Dieser Artikel gehört zu keinem Bündel".into();
+            return;
+        };
+        let ids = self.bundles.ids(&head);
+        let mut n = 0;
+        for s in self.stories.iter_mut().chain(self.bundles.hidden()).filter(|s| !s.read && ids.contains(&s.id)) {
+            if self.db.set_read(&s.id, true).is_ok() {
+                s.read = true;
+                n += 1;
+            }
+        }
+        self.status = format!("Thema gelesen, {n} weitere Artikel markiert");
+        self.reload_nav();
+        self.load_similar();
     }
 
     /// Wie `reload_stories`, aber der gerade offene Artikel bleibt offen, auch
@@ -365,10 +446,11 @@ impl App {
         self.reload_stories();
         if let (None, Some(s)) = (self.sel, open) {
             let title = |id: &str| self.feed_title(id).to_lowercase();
+            let member = |o: &Story| self.bundles.is_member(&o.id);
             let pos = match self.active_sort() {
                 Sort::Relevance => old_pos,
-                Sort::Newest => self.stories.iter().position(|o| o.published < s.published),
-                Sort::Oldest => self.stories.iter().position(|o| o.published > s.published),
+                Sort::Newest => self.stories.iter().position(|o| !member(o) && o.published < s.published),
+                Sort::Oldest => self.stories.iter().position(|o| !member(o) && o.published > s.published),
                 Sort::Feed => {
                     let key = |s: &Story| (title(&s.feed_id), std::cmp::Reverse(s.published));
                     let own = key(&s);
@@ -392,16 +474,7 @@ impl App {
         if idx >= self.stories.len() {
             return Task::none();
         }
-        self.sel = Some(idx);
-        self.show_share = false;
-        let story = &mut self.stories[idx];
-        self.article = article::parse(&story.content, &story.url);
-        self.similar = self.db.similar(&story.id).unwrap_or_default();
-        if !story.read {
-            story.read = true;
-            let _ = self.db.set_read(&story.id, true);
-            self.reload_nav();
-        }
+        self.show_story(idx);
         // Lese-Ansicht nach oben, Auswahl in der Liste sichtbar halten.
         let top = idx as f32 * ROW_HEIGHT;
         let mut y = self.list_offset;
@@ -416,6 +489,46 @@ impl App {
             operation::snap_to(READER_ID, RelativeOffset::START),
             operation::scroll_to(LIST_ID, AbsoluteOffset { x: 0.0, y }),
         ])
+    }
+
+    fn open_mute(&mut self) -> Task<Message> {
+        self.mute = mute::Form::open(&self.db, self.selected());
+        self.dialog = Some(Dialog::Mute);
+        operation::focus(mute::INPUT_ID)
+    }
+
+    fn update_mute(&mut self, event: mute::Event) -> Task<Message> {
+        // Nach einem Klick geht es im Feld weiter, Enter legt die Regel an.
+        let refocus = matches!(event, mute::Event::Pick(_) | mute::Event::OnlyFeed(_));
+        match self.mute.update(&mut self.db, event) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.reload_nav();
+                // Der offene Artikel bleibt stehen, außer die Regel gilt für ihn.
+                if self.selected().is_some_and(|s| self.mute.hides(s)) {
+                    self.reload_stories();
+                } else {
+                    self.reload_keeping_open();
+                }
+                self.load_relations();
+            }
+            Err(e) => self.status = format!("Stummschalten fehlgeschlagen: {e}"),
+        }
+        if refocus { operation::focus(mute::INPUT_ID) } else { Task::none() }
+    }
+
+    /// Zeigt einen Artikel aus der Liste rechts an und markiert ihn als gelesen.
+    fn show_story(&mut self, idx: usize) {
+        self.sel = Some(idx);
+        self.show_share = false;
+        let story = &mut self.stories[idx];
+        self.article = article::parse(&story.content, &story.url);
+        self.similar = self.db.similar(&story.id).unwrap_or_default();
+        if !story.read {
+            story.read = true;
+            let _ = self.db.set_read(&story.id, true);
+            self.reload_nav();
+        }
     }
 
     fn load_pictures(&mut self) -> Task<Message> {
@@ -542,7 +655,10 @@ impl App {
         // Ordner/Fokus: nur die sichtbaren Artikel; Feed/Alle: alles bis jetzt.
         let n = match self.nav.get(self.nav_idx) {
             Some(Nav::Folder(_)) | Some(Nav::Focus) | Some(Nav::Starred) => {
-                let ids: Vec<String> = self.stories.iter().filter(|s| !s.read).map(|s| s.id.clone()).collect();
+                let ids: Vec<String> = {
+                    let hidden = self.bundles.hidden().map(|s| &*s);
+                    self.stories.iter().chain(hidden).filter(|s| !s.read).map(|s| s.id.clone()).collect()
+                };
                 ids.iter().filter(|id| self.db.set_read(id, true).is_ok()).count()
             }
             _ => self.db.mark_all_read(feed.as_deref(), now() + 1).unwrap_or(0),
@@ -605,8 +721,15 @@ impl App {
             Key::Character("K") => return self.select_nav(self.nav_idx.saturating_sub(1)),
             Key::Character("o") | Key::Named(Named::Enter) => self.open_link(),
             Key::Character("m") => self.toggle_read(),
+            Key::Character("M") => self.mark_bundle_read(),
+            Key::Character("g") => {
+                if let Some(id) = self.selected().map(|s| s.id.clone()) {
+                    self.toggle_bundle(&id);
+                }
+            }
             Key::Character("s") => self.toggle_star(),
             Key::Character("z") => self.snooze(),
+            Key::Character("x") => return self.open_mute(),
             Key::Character("c") => return self.share(share::Target::Link),
             Key::Character("b") => return self.flip(Toggle::Pictures),
             Key::Character("e") => self.show_similar = !self.show_similar,
@@ -673,7 +796,7 @@ impl App {
                 self.status = if on { "Bilder an" } else { "Bilder aus" }.into();
                 self.load_pictures()
             }
-            Toggle::HideOutdated => {
+            Toggle::HideOutdated | Toggle::Bundle => {
                 self.reload_nav();
                 self.reload_keeping_open();
                 Task::none()
@@ -777,6 +900,9 @@ impl App {
     /// Öffnet einen Artikel, der nicht in der Liste stehen muss.
     fn open_similar(&mut self, idx: usize) -> Task<Message> {
         let Some(story) = self.similar.get(idx).cloned() else { return Task::none() };
+        if self.bundles.is_member(&story.id) && !self.stories.iter().any(|s| s.id == story.id) {
+            self.toggle_bundle(&story.id);
+        }
         let pos = self.stories.iter().position(|s| s.id == story.id).unwrap_or_else(|| {
             let pos = self.sel.map_or(0, |i| i + 1).min(self.stories.len());
             self.stories.insert(pos, story);
@@ -794,7 +920,7 @@ impl App {
             }
         }
         let read: Vec<&str> = self.similar.iter().filter(|s| s.read).map(|s| s.id.as_str()).collect();
-        self.stories.iter_mut().filter(|s| read.contains(&s.id.as_str())).for_each(|s| s.read = true);
+        self.stories.iter_mut().chain(self.bundles.hidden()).filter(|s| read.contains(&s.id.as_str())).for_each(|s| s.read = true);
         self.status = format!("{n} ähnliche Artikel als gelesen markiert");
         self.reload_nav();
     }
@@ -832,6 +958,7 @@ impl App {
                 ("Tastenkürzel", scrollable(list).direction(slim()).style(style::scroll).into())
             }
             Dialog::Settings => ("Einstellungen", settings::view(self)),
+            Dialog::Mute => ("Stummschalten", mute::view(self, &self.mute)),
         };
         let close = Message::Dialog(None);
         let head = row![
@@ -873,6 +1000,7 @@ impl App {
             Message::OpenLink => self.open_link(),
             Message::Sync => return self.start_sync(),
             Message::Synced(res) => {
+                self.teasers.clear();
                 self.syncing = false;
                 match res {
                     Ok(report) => self.status = format!("Sync fertig: {report}"),
@@ -899,10 +1027,13 @@ impl App {
                 }
             }
             Message::Frame(at) => self.now = at,
+            Message::Dialog(Some(Dialog::Mute)) => return self.open_mute(),
             Message::Dialog(d) => self.dialog = d,
+            Message::Mute(e) => return self.update_mute(e),
             Message::OpenPreview => return self.open_preview(),
             Message::ClosePreview => return self.close_preview(),
             Message::PreviewLoaded(id, result) => return self.preview_loaded(&id, result),
+            Message::ToggleBundle(id) => self.toggle_bundle(&id),
             Message::ToggleSimilar => self.show_similar = !self.show_similar,
             Message::OpenSimilar(i) => return self.open_similar(i),
             Message::MarkSimilarRead => self.mark_similar_read(),
@@ -998,14 +1129,14 @@ impl App {
     fn view_main(&self) -> Element<'_, Message> {
         // Suche und Listen teilen sich die linke Seite, der Artikel nutzt die volle Höhe.
         let lists = row![
-            container(self.view_nav()).padding(8).width(270).height(Fill).style(style::panel),
-            container(self.view_list()).padding(8).width(440).height(Fill).style(style::panel),
+            container(self.view_nav()).padding(8).width(NAV_WIDTH).height(Fill).style(style::panel),
+            container(self.view_list()).padding(8).width(LIST_WIDTH).height(Fill).style(style::panel),
         ]
         .spacing(GAP)
         .height(Fill);
         let search = row![self.view_search(), self.view_sync_button()].spacing(GAP).align_y(iced::Alignment::Center);
         let body = row![
-            column![search, lists].spacing(GAP).width(270.0 + 440.0 + GAP),
+            column![search, lists].spacing(GAP).width(NAV_WIDTH + LIST_WIDTH + GAP),
             container(self.view_reader()).padding(8).width(Fill).height(Fill).style(style::panel),
         ]
         .spacing(GAP)
@@ -1165,41 +1296,8 @@ impl App {
             };
             return column![head, container(text(msg).size(14).color(style::DIM)).center(Fill)].into();
         }
-        let items = self.stories.iter().enumerate().map(|(i, s)| {
-            let marker = match (s.starred, s.score) {
-                (true, _) => "★ ",
-                (_, 1) => "▲ ",
-                (_, -1) => "▼ ",
-                _ => "",
-            };
-            let title = text(format!("{marker}{}", decode_entities(&s.title)))
-                .size(14)
-                .wrapping(text::Wrapping::None)
-                .color(if s.read { style::DIM } else { style::TEXT })
-                .font(if s.read { Font::DEFAULT } else { BOLD });
-            let meta = text(format!("{} · {}", self.feed_title(&s.feed_id), fmt_date(s.published)))
-                .size(12)
-                .color(style::DIM)
-                .wrapping(text::Wrapping::None);
-            let dot = container(Space::new().width(8).height(8)).style(style::dot(!s.read));
-            let mut badges = row![].spacing(4);
-            if self.outdated_counts.contains_key(&s.id) {
-                badges = badges.push(badge("Update".into()));
-            }
-            if let Some(n) = self.similar_counts.get(&s.id).filter(|_| self.is_on(Toggle::Similar)) {
-                badges = badges.push(badge(format!("≈ {n}")));
-            }
-            let content = row![dot, self.icon(&s.feed_id), column![title, meta].spacing(4).width(Fill).clip(true), badges]
-                .spacing(10)
-                .align_y(iced::Alignment::Center);
-            button(content)
-                .width(Fill)
-                .height(ROW_HEIGHT)
-                .padding([6, 8])
-                .style(style::list_row(Some(i) == self.sel))
-                .on_press(Message::StorySelect(i))
-                .into()
-        });
+        let now = now();
+        let items = self.stories.iter().enumerate().map(|(i, s)| self.view_row(i, s, now));
         let list = slim_scroll(column(items).padding(iced::padding::right(12)))
             .id(LIST_ID)
             .on_scroll(Message::ListScrolled);
@@ -1243,6 +1341,7 @@ impl App {
         let main = row![
             tool(if s.starred { "★ Gemerkt" } else { "☆ Merken" }, s.starred, Some(Message::ToggleStar)),
             tool("Aufschieben", false, Some(Message::Snooze)),
+            tool("Stumm", false, Some(Message::Dialog(Some(Dialog::Mute)))),
             tool("Vorschau", false, Some(Message::OpenPreview)),
             tool("Teilen", self.show_share, Some(Message::ToggleShare)),
             tool("A−", false, self.font_step(-1)),
@@ -1265,6 +1364,61 @@ impl App {
             tools = tools.push(self.view_similar());
         }
         tools.into()
+    }
+
+    /// Eine Zeile der Liste: Blog, Titel mit Mini-Zusammenfassung, Alter und Marken.
+    fn view_row<'a>(&'a self, i: usize, s: &'a Story, now: i64) -> Element<'a, Message> {
+        let marker = match (s.starred, s.score) {
+            (true, _) => "★ ",
+            (_, 1) => "▲ ",
+            (_, -1) => "▼ ",
+            _ => "",
+        };
+        let small = |t: String| text(t).size(12).color(style::DIM).wrapping(text::Wrapping::None);
+        let title = text(format!("{marker}{}", decode_entities(&s.title)))
+            .size(14)
+            .wrapping(text::Wrapping::None)
+            .color(if s.read { style::DIM } else { style::TEXT })
+            .font(if s.read { Font::DEFAULT } else { BOLD });
+        let bundle = self.bundles.info(&s.id);
+        let mut digest = row![].spacing(8);
+        if let Some((topic, _)) = bundle.filter(|(topic, _)| !topic.is_empty()) {
+            digest = digest.push(small(topic.into()).color(style::ACCENT));
+        }
+        digest = digest.push(small(self.teasers.get(&s.id).cloned().unwrap_or_default()));
+
+        let dot = container(Space::new().width(8).height(8)).style(style::dot(!s.read));
+        let blog = text(short_name(&self.feed_title(&s.feed_id))).size(10).color(style::DIM).wrapping(text::Wrapping::None);
+        let blog = column![self.icon(&s.feed_id), blog].spacing(5).width(66).align_x(iced::Alignment::Center).clip(true);
+
+        let mut side = column![text(fmt_age(now - s.published, s.published)).size(11).color(style::DIM)]
+            .spacing(4)
+            .align_x(iced::Alignment::End);
+        if let Some((_, n)) = bundle {
+            let label = format!("{}{n}", if self.bundles.is_open(&s.id) { "−" } else { "+" });
+            let more = button(text(label).size(11).wrapping(text::Wrapping::None))
+                .padding([1, 7])
+                .style(style::tool(false))
+                .on_press(Message::ToggleBundle(s.id.clone()));
+            side = side.push(more);
+        } else if self.outdated_counts.contains_key(&s.id) {
+            side = side.push(badge("Update".into()));
+        } else if !self.bundles.is_member(&s.id)
+            && let Some(n) = self.similar_counts.get(&s.id).filter(|_| self.is_on(Toggle::Similar))
+        {
+            side = side.push(badge(format!("≈ {n}")));
+        }
+        let indent = if self.bundles.is_member(&s.id) { 18.0 } else { 0.0 };
+        let content = row![dot, blog, column![title, digest].spacing(4).width(Fill).clip(true), side]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+        button(content)
+            .width(Fill)
+            .height(ROW_HEIGHT)
+            .padding(iced::Padding { top: 6.0, right: 8.0, bottom: 6.0, left: 6.0 + indent })
+            .style(style::list_row(Some(i) == self.sel))
+            .on_press(Message::StorySelect(i))
+            .into()
     }
 
     /// Titel der Ansicht, Sortierung und Gelesen-Schalter in einer Zeile.
@@ -1454,6 +1608,15 @@ fn run_sync(cfg: &Config) -> Result<String, String> {
 }
 
 /// Unix-Zeit → "TT.MM.JJJJ" (UTC, ohne zusätzliche Abhängigkeit).
+/// Alter für die Liste: „12 Min“, „5 Std“, danach das Datum ohne Jahr.
+fn fmt_age(seconds: i64, published: i64) -> String {
+    match seconds {
+        s if s < 3600 => format!("{} Min", (s / 60).max(0)),
+        s if s < 86_400 => format!("{} Std", s / 3600),
+        _ => fmt_date(published)[..6].into(),
+    }
+}
+
 fn fmt_date(ts: i64) -> String {
     let days = ts.div_euclid(86_400);
     // Algorithmus von Howard Hinnant (civil_from_days)

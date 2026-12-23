@@ -7,8 +7,10 @@
 pub mod article;
 pub mod config;
 pub mod db;
+pub mod digest;
 pub mod fulltext;
 pub mod model;
+pub mod mute;
 pub mod related;
 pub mod source;
 pub mod sync;
