@@ -260,6 +260,7 @@ snooze_days = 3
 - [ ] Vorschau im Alltag beobachten: Reste von Werbung oder fehlenden Text als Regel ergänzen
 
 ### Verbessern
+- [ ] Überblick: Zeiträume „3 Tage“ und „Woche“, ältere Berichte zum selben Thema mitzählen, siehe [PLAN.md](PLAN.md)
 - [ ] Lesen am Handy, siehe [PLAN.md](PLAN.md)
 - [ ] Tastenbelegung überarbeiten, eventuell einstellbar machen
 - [ ] Training (Like/Dislike für Autor, Tag, Titel) aus der App an NewsBlur senden

@@ -37,6 +37,9 @@ Alles außer der KI läuft auf einem LXC mit 1 Kern und 512 MB. Nur das Bauen de
 - [x] Neuer Eintrag „Überblick“ in der Seitenleiste, für heute, gestern oder seit dem letzten Öffnen
 - [x] Sortiert danach, wie viele Blogs berichten
 - [x] Je Thema Überschrift, Anriss und Quellen, ohne KI
+- [ ] Zusätzliche Zeiträume „3 Tage“ und „Woche“, etwa nach dem Urlaub
+- [ ] Ältere Berichte zum selben Thema mitzählen (bis drei Tage vor dem Zeitraum). Sonst fehlt „Heute“ ein Thema,
+  wenn der zweite Blog schon gestern berichtet hat
 
 ### 3. Homeserver in Betrieb nehmen
 - [ ] Schritte aus der README, danach laufen Sync und Aufbereitung im Hintergrund
