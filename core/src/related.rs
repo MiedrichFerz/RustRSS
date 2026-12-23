@@ -173,7 +173,7 @@ fn canonical_url(url: &str) -> String {
 }
 
 /// Textanfang ohne HTML-Tags.
-fn plain_text(html: &str) -> String {
+pub(crate) fn plain_text(html: &str) -> String {
     let mut out = String::new();
     let mut in_tag = false;
     let mut chars = 0;
@@ -199,7 +199,7 @@ fn plain_text(html: &str) -> String {
 }
 
 /// Bedeutungstragende Wörter, klein geschrieben und grob auf den Stamm gekürzt.
-fn terms(text: &str) -> impl Iterator<Item = String> {
+pub(crate) fn terms(text: &str) -> impl Iterator<Item = String> {
     let clean = text.to_lowercase().replace(['\u{ad}', '\u{200b}'], "");
     let words: Vec<String> = clean
         .split(|c: char| !c.is_alphanumeric())

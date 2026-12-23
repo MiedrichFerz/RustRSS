@@ -13,7 +13,7 @@ reader-core = { version = "0.1.0", path = "../core" }
 reader-home = { version = "0.1.0", path = "../home" }
 reader-newsblur = { version = "0.1.0", path = "../newsblur" }
 reqwest = { version = "0.13.5", features = ["gzip"] }
-tokio = { version = "1.55.0", features = ["rt", "sync"] }
+tokio = { version = "1.55.0", features = ["rt", "sync", "time"] }
 
 [target."cfg(windows)".build-dependencies]
 winresource = "0.1.34"

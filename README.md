@@ -109,7 +109,8 @@ den Port ins Internet freizugeben.
 | `j` / `k`, Pfeiltasten | nächster / vorheriger Artikel (markiert als gelesen) |
 | `J` / `K` | nächster / vorheriger Feed bzw. Ordner |
 | `o`, Enter | im Browser öffnen (oder auf die Überschrift klicken) |
-| Leertaste | Artikel weiterblättern |
+| Leertaste | Vorschau mit dem kompletten Artikel öffnen / schließen |
+| Bild ↓ / Bild ↑ | im Artikel blättern |
 | `m` | gelesen / ungelesen umschalten |
 | `s` | merken |
 | `z` | aufschieben (Standard 3 Tage) |
@@ -125,6 +126,20 @@ den Port ins Internet freizugeben.
 | `r` | jetzt synchronisieren |
 | `,` | Einstellungen (auch über das Zahnrad unten rechts) |
 | `?`, F1 | Übersicht der Tastenkürzel |
+
+## Vorschau mit dem kompletten Artikel
+
+Viele Feeds liefern nur einen Anriss. Die Leertaste lädt den ganzen Artikel von der Webseite und zeigt ihn ohne
+Menüs, Werbung und Empfehlungen. In der Vorschau wechseln `←` / `→` (oder `j` / `k`) den
+Artikel, `↑` / `↓` scrollen, Leertaste oder Esc schließen.
+
+- Mehrseitige Artikel werden zusammengesetzt (bis 12 Seiten).
+- Der Text bleibt im Cache, ist also offline lesbar und durchsuchbar, bis der Artikel sich ändert oder aufgeräumt wird.
+- Geladen wird nur beim Öffnen der Vorschau, Skripte der Webseite laufen nie.
+- Bezahlartikel zeigen nur den freien Teil. Seiten, die erst eine Zustimmung zu Cookies verlangen (z. B. Golem.de),
+  bleiben beim Anriss.
+
+Die Regeln zum Bereinigen stehen oben in `core/src/fulltext.rs`.
 
 ## Doppelte und ähnliche Artikel
 
@@ -161,5 +176,4 @@ snooze_days = 3
 ## Noch offen
 
 - Training (Like/Dislike für Autor, Tag, Titel) aus der GUI an NewsBlur senden
-- Volltext nachladen bei Feeds, die nur einen Anriss liefern
 - Bilder dauerhaft zwischenspeichern (bisher nur für die laufende Sitzung)

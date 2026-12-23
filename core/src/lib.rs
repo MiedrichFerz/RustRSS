@@ -7,6 +7,7 @@
 pub mod article;
 pub mod config;
 pub mod db;
+pub mod fulltext;
 pub mod model;
 pub mod related;
 pub mod source;

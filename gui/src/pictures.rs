@@ -12,6 +12,8 @@ const PARALLEL: usize = 6;
 const MAX_BYTES: usize = 15 * 1024 * 1024;
 /// Größere Bilder werden verkleinert, die Lese-Ansicht ist höchstens 760 Pixel breit.
 const MAX_SIZE: (u32, u32) = (1520, 4000);
+/// Sehr lange Artikel laden nur ihre ersten Bilder, die übrigen stehen als Link da.
+const MAX_PER_ARTICLE: usize = 40;
 /// So viele Bilder bleiben für schnelles Zurückblättern im Speicher.
 const KEEP: usize = 60;
 
@@ -65,6 +67,7 @@ impl Pictures {
                 Kind::Image { url, .. } => Some(url.as_str()),
                 _ => None,
             })
+            .take(MAX_PER_ARTICLE)
             .collect();
         // Fehlgeschlagene beim nächsten Öffnen erneut versuchen.
         self.loaded.retain(|_, p| matches!(p, Picture::Ready(_) | Picture::Hidden));

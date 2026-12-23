@@ -37,26 +37,12 @@ CREATE TABLE IF NOT EXISTS stories (
 CREATE INDEX IF NOT EXISTS stories_feed ON stories(feed_id, published);
 CREATE INDEX IF NOT EXISTS stories_unread ON stories(read, published);
 
--- Volltextsuche (SQLite FTS5), synchron gehalten per Trigger.
+-- Volltextsuche (SQLite FTS5), synchron gehalten per Trigger (siehe TRIGGERS).
 CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts USING fts5(
     title, author, tags, content,
     content = 'stories', content_rowid = 'rowid',
     tokenize = 'unicode61 remove_diacritics 2'
 );
-CREATE TRIGGER IF NOT EXISTS stories_ai AFTER INSERT ON stories BEGIN
-    INSERT INTO stories_fts(rowid, title, author, tags, content)
-    VALUES (new.rowid, new.title, new.author, new.tags, new.content);
-END;
-CREATE TRIGGER IF NOT EXISTS stories_ad AFTER DELETE ON stories BEGIN
-    INSERT INTO stories_fts(stories_fts, rowid, title, author, tags, content)
-    VALUES ('delete', old.rowid, old.title, old.author, old.tags, old.content);
-END;
-CREATE TRIGGER IF NOT EXISTS stories_au AFTER UPDATE OF title, author, tags, content ON stories BEGIN
-    INSERT INTO stories_fts(stories_fts, rowid, title, author, tags, content)
-    VALUES ('delete', old.rowid, old.title, old.author, old.tags, old.content);
-    INSERT INTO stories_fts(rowid, title, author, tags, content)
-    VALUES (new.rowid, new.title, new.author, new.tags, new.content);
-END;
 
 -- Lokale Aktionen, die noch ans Backend gemeldet werden müssen.
 CREATE TABLE IF NOT EXISTS outbox (
@@ -78,6 +64,27 @@ CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+"#;
+
+/// Durchsuchbar ist der nachgeladene Volltext, sonst der Inhalt aus dem Feed.
+const TRIGGERS: &str = r#"
+DROP TRIGGER IF EXISTS stories_ai;
+CREATE TRIGGER stories_ai AFTER INSERT ON stories BEGIN
+    INSERT INTO stories_fts(rowid, title, author, tags, content)
+    VALUES (new.rowid, new.title, new.author, new.tags, COALESCE(new.full_text, new.content));
+END;
+DROP TRIGGER IF EXISTS stories_ad;
+CREATE TRIGGER stories_ad AFTER DELETE ON stories BEGIN
+    INSERT INTO stories_fts(stories_fts, rowid, title, author, tags, content)
+    VALUES ('delete', old.rowid, old.title, old.author, old.tags, COALESCE(old.full_text, old.content));
+END;
+DROP TRIGGER IF EXISTS stories_au;
+CREATE TRIGGER stories_au AFTER UPDATE OF title, author, tags, content, full_text ON stories BEGIN
+    INSERT INTO stories_fts(stories_fts, rowid, title, author, tags, content)
+    VALUES ('delete', old.rowid, old.title, old.author, old.tags, COALESCE(old.full_text, old.content));
+    INSERT INTO stories_fts(rowid, title, author, tags, content)
+    VALUES (new.rowid, new.title, new.author, new.tags, COALESCE(new.full_text, new.content));
+END;
 "#;
 
 /// So viele Artikel zeigt eine Liste höchstens, wenn nichts anderes verlangt ist.
@@ -319,6 +326,7 @@ impl Db {
         self.conn.execute(
             "UPDATE stories SET title = ?2, author = ?3, url = ?4, content = ?5, tags = ?6,
                                 published = ?7, score = ?8,
+                                full_text = CASE WHEN title = ?2 AND content = ?5 THEN full_text END,
                                 starred = CASE WHEN ?10 THEN ?9 ELSE starred END
              WHERE id = ?1",
             params![
@@ -550,6 +558,19 @@ impl Db {
 
     // ---------- Aufbewahrung ----------
 
+    // ---------- Volltext ----------
+
+    /// Von der Webseite nachgeladener Artikel, bereinigtes HTML.
+    pub fn full_text(&self, id: &str) -> Result<Option<String>> {
+        let text = self.conn.query_row("SELECT full_text FROM stories WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(text.flatten())
+    }
+
+    pub fn set_full_text(&self, id: &str, html: &str) -> Result<()> {
+        self.conn.execute("UPDATE stories SET full_text = ?2 WHERE id = ?1", params![id, html])?;
+        Ok(())
+    }
+
     // ---------- Doppelte und ähnliche Artikel ----------
 
     /// Sucht überholte Fassungen und ähnliche Artikel im ganzen Cache.
@@ -649,6 +670,16 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch("ALTER TABLE stories ADD COLUMN newer_id TEXT")?;
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS stories_newer ON stories(newer_id) WHERE newer_id IS NOT NULL")?;
+    let has_full_text: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('stories') WHERE name = 'full_text'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_full_text {
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE; ALTER TABLE stories ADD COLUMN full_text TEXT; {TRIGGERS} COMMIT;"
+        ))?;
+    }
     Ok(())
 }
 
@@ -741,6 +772,21 @@ mod tests {
         assert_eq!(ids(Sort::Oldest, ""), "abc");
         assert_eq!(ids(Sort::Feed, ""), "bca");
         assert_eq!(ids(Sort::Oldest, "rust"), "abc");
+    }
+
+    #[test]
+    fn full_text_is_searchable_until_article_changes() {
+        let db = Db::open_in_memory().unwrap();
+        let s = story("1", "Akku", now());
+        db.insert_story(&s, false).unwrap();
+        let hits = |q: &str| db.stories(&StoryFilter { query: q.into(), ..Default::default() }).unwrap().len();
+        db.set_full_text("1", "<p>Lithiumschwefel</p>").unwrap();
+        assert_eq!(hits("lithiumschwefel"), 1);
+        db.update_story_content(&s, false).unwrap();
+        assert!(db.full_text("1").unwrap().is_some());
+        db.update_story_content(&Story { content: "Neufassung".into(), ..s }, false).unwrap();
+        assert_eq!(db.full_text("1").unwrap(), None);
+        assert_eq!((hits("lithiumschwefel"), hits("neufassung")), (0, 1));
     }
 
     #[test]

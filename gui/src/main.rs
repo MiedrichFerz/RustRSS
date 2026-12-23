@@ -3,6 +3,7 @@
 
 mod article_view;
 mod pictures;
+mod preview;
 mod settings;
 mod share;
 mod slider;
@@ -17,6 +18,7 @@ use iced::widget::{
 };
 use iced::{font, time, window, Element, Fill, Font, Subscription, Task, Theme};
 use pictures::{Picture, Pictures};
+use preview::{Loaded, Preview, State, PREVIEW_ID};
 use reader_core::article::{self, Block};
 use reader_core::text::decode_entities;
 use reader_core::{now, sync::sync, Config, Db, Feed, Sort, Story, StoryFilter, DEFAULT_LIMIT};
@@ -35,12 +37,15 @@ const ROW_HEIGHT: f32 = 58.0;
 const SEARCH_ID: &str = "search";
 const LIST_ID: &str = "list";
 const READER_ID: &str = "reader";
+/// So weit blättern Bild auf und Bild ab.
+const PAGE_STEP: f32 = 400.0;
 const NO_FOCUS: &str = "none";
 
 const SHORTCUTS: &[(&[&str], &str)] = &[
-    (&["j", "k"], "nächster / vorheriger Artikel"),
+    (&["→", "←"], "nächster / vorheriger Artikel (auch j / k)"),
     (&["J", "K"], "nächster / vorheriger Blog"),
-    (&["Leertaste"], "im Artikel weiterblättern"),
+    (&["Leertaste"], "Vorschau mit dem kompletten Artikel"),
+    (&["Bild ↓", "Bild ↑"], "im Artikel blättern"),
     (&["o", "Enter"], "im Browser öffnen"),
     (&["m"], "gelesen / ungelesen"),
     (&["s"], "merken"),
@@ -142,6 +147,8 @@ struct App {
     /// Zeitpunkt des letzten Bildes, für die Animation des Schiebereglers.
     now: Instant,
     dialog: Option<Dialog>,
+    /// Schnellvorschau mit dem kompletten Artikel.
+    preview: Option<Preview>,
     /// Artikel anderer Blogs zum Thema des offenen Artikels.
     similar: Vec<Story>,
     show_similar: bool,
@@ -168,6 +175,9 @@ enum Message {
     SetNumber(Number, bool),
     Frame(Instant),
     Dialog(Option<Dialog>),
+    OpenPreview,
+    ClosePreview,
+    PreviewLoaded(String, Result<Loaded, String>),
     ToggleSimilar,
     OpenSimilar(usize),
     MarkSimilarRead,
@@ -232,6 +242,7 @@ impl App {
             sliders,
             now: Instant::now(),
             dialog: None,
+            preview: None,
             similar: Vec::new(),
             show_similar: false,
             similar_counts: HashMap::new(),
@@ -401,7 +412,8 @@ impl App {
             self.pictures.stop();
             return Task::none();
         }
-        self.pictures.load(&self.article).map(|(url, picture)| Message::PictureLoaded(url, picture))
+        let blocks = self.preview.as_ref().map_or(&self.article, |p| &p.blocks);
+        self.pictures.load(blocks).map(|(url, picture)| Message::PictureLoaded(url, picture))
     }
 
     /// Öffnet einen Link im Browser. Feeds sind fremde Daten, daher nur Weblinks.
@@ -554,6 +566,21 @@ impl App {
             }
             return Task::none();
         }
+        if self.preview.is_some() {
+            let scroll = |y| operation::scroll_by(PREVIEW_ID, AbsoluteOffset { x: 0.0, y });
+            match modified_key.as_ref() {
+                Key::Named(Named::Space | Named::Escape) => return self.close_preview(),
+                Key::Named(Named::ArrowDown) => return scroll(80.0),
+                Key::Named(Named::ArrowUp) => return scroll(-80.0),
+                Key::Named(Named::PageDown) => return scroll(PAGE_STEP),
+                Key::Named(Named::PageUp) => return scroll(-PAGE_STEP),
+                Key::Character("j") | Key::Named(Named::ArrowRight) => return self.step_preview(1),
+                Key::Character("k") | Key::Named(Named::ArrowLeft) => return self.step_preview(-1),
+                // Diese wirken wie sonst auch auf den offenen Artikel.
+                Key::Character("o" | "m" | "s" | "c" | "b" | "+" | "-") | Key::Named(Named::Enter) => {}
+                _ => return Task::none(),
+            }
+        }
         let is_mark_all = matches!(&modified_key, Key::Character(c) if c.as_str() == "A");
         if !is_mark_all {
             self.confirm_mark_all = false;
@@ -561,8 +588,8 @@ impl App {
         let next = self.sel.map_or(0, |i| (i + 1).min(self.stories.len().saturating_sub(1)));
         let prev = self.sel.map_or(0, |i| i.saturating_sub(1));
         match modified_key.as_ref() {
-            Key::Character("j") | Key::Named(Named::ArrowDown) => return self.select_story(next),
-            Key::Character("k") | Key::Named(Named::ArrowUp) => return self.select_story(prev),
+            Key::Character("j") | Key::Named(Named::ArrowDown | Named::ArrowRight) => return self.select_story(next),
+            Key::Character("k") | Key::Named(Named::ArrowUp | Named::ArrowLeft) => return self.select_story(prev),
             Key::Character("J") => return self.select_nav(self.nav_idx + 1),
             Key::Character("K") => return self.select_nav(self.nav_idx.saturating_sub(1)),
             Key::Character("o") | Key::Named(Named::Enter) => self.open_link(),
@@ -595,9 +622,12 @@ impl App {
                 self.by_relevance = true;
                 self.reload_stories();
             }
-            Key::Named(Named::Space) => {
-                // Lese-Ansicht ein Stück weiterblättern.
-                return operation::scroll_by(READER_ID, AbsoluteOffset { x: 0.0, y: 400.0 });
+            Key::Named(Named::Space) => return self.open_preview(),
+            Key::Named(Named::PageDown) => {
+                return operation::scroll_by(READER_ID, AbsoluteOffset { x: 0.0, y: PAGE_STEP });
+            }
+            Key::Named(Named::PageUp) => {
+                return operation::scroll_by(READER_ID, AbsoluteOffset { x: 0.0, y: -PAGE_STEP });
             }
             _ => {}
         }
@@ -657,6 +687,66 @@ impl App {
 
     pub fn font_step(&self, by: i32) -> Option<Message> {
         FONT_SIZES.contains(&self.font_size.saturating_add_signed(by)).then_some(Message::FontSize(by))
+    }
+
+    // ---------- Schnellvorschau ----------
+
+    fn open_preview(&mut self) -> Task<Message> {
+        let select = match self.sel {
+            Some(_) => Task::none(),
+            None => self.select_story(0),
+        };
+        let Some(story) = self.selected() else { return select };
+        let saved = self.db.full_text(&story.id).ok().flatten();
+        let (preview, load) = Preview::open(story, saved, &self.article);
+        self.preview = Some(preview);
+        let top = operation::snap_to(PREVIEW_ID, RelativeOffset::START);
+        Task::batch([select, load, top, self.load_pictures()])
+    }
+
+    fn close_preview(&mut self) -> Task<Message> {
+        self.preview = None;
+        self.load_pictures()
+    }
+
+    /// Nächster oder vorheriger Artikel, ohne die Vorschau zu schließen.
+    fn step_preview(&mut self, by: isize) -> Task<Message> {
+        let Some(idx) = self.sel.and_then(|i| i.checked_add_signed(by)).filter(|i| *i < self.stories.len()) else {
+            return Task::none();
+        };
+        self.preview = None;
+        let select = self.select_story(idx);
+        Task::batch([select, self.open_preview()])
+    }
+
+    fn preview_loaded(&mut self, id: &str, result: Result<Loaded, String>) -> Task<Message> {
+        // Nur Vollständiges speichern, alles andere beim nächsten Mal neu versuchen.
+        if let Ok(Loaded { html, note: None }) = &result {
+            let _ = self.db.set_full_text(id, html);
+        }
+        let Some(story) = self.selected().filter(|s| s.id == id).cloned() else { return Task::none() };
+        let Some(preview) = self.preview.as_mut().filter(|p| p.story_id == id && p.state == State::Loading) else {
+            return Task::none();
+        };
+        preview.loaded(&story, result);
+        self.load_pictures()
+    }
+
+    /// Datum, Autor und Schlagwörter.
+    pub fn story_meta(&self, s: &Story) -> String {
+        let mut meta = vec![fmt_date(s.published)];
+        match self.outdated_counts.get(&s.id) {
+            Some(1) => meta.push("aktualisierte Fassung".into()),
+            Some(n) => meta.push(format!("aktualisierte Fassung, ersetzt {n} frühere")),
+            None => {}
+        }
+        if !s.author.is_empty() {
+            meta.push(s.author.clone());
+        }
+        if !s.tags.is_empty() {
+            meta.push(s.tags.join(", "));
+        }
+        meta.join(" · ")
     }
 
     // ---------- Doppelte und ähnliche Artikel ----------
@@ -793,6 +883,9 @@ impl App {
             }
             Message::Frame(at) => self.now = at,
             Message::Dialog(d) => self.dialog = d,
+            Message::OpenPreview => return self.open_preview(),
+            Message::ClosePreview => return self.close_preview(),
+            Message::PreviewLoaded(id, result) => return self.preview_loaded(&id, result),
             Message::ToggleSimilar => self.show_similar = !self.show_similar,
             Message::OpenSimilar(i) => return self.open_similar(i),
             Message::MarkSimilarRead => self.mark_similar_read(),
@@ -909,6 +1002,9 @@ impl App {
         .height(Fill);
 
         let main = column![top, body, self.view_footer()].spacing(10).padding(12);
+        if let (Some(p), Some(s)) = (&self.preview, self.selected()) {
+            return stack![main, preview::view(self, p, s)].into();
+        }
         match self.dialog {
             Some(d) => stack![main, self.view_dialog(d)].into(),
             None => main.into(),
@@ -1096,18 +1192,6 @@ impl App {
             .max_width(480);
             return slim_scroll(container(hint).center_x(Fill).padding(28)).into();
         };
-        let mut meta = vec![fmt_date(s.published)];
-        match self.outdated_counts.get(&s.id) {
-            Some(1) => meta.push("aktualisierte Fassung".into()),
-            Some(n) => meta.push(format!("aktualisierte Fassung, ersetzt {n} frühere")),
-            None => {}
-        }
-        if !s.author.is_empty() {
-            meta.push(s.author.clone());
-        }
-        if !s.tags.is_empty() {
-            meta.push(s.tags.join(", "));
-        }
         let source = row![self.icon(&s.feed_id), text(self.feed_title(&s.feed_id)).size(13).color(style::ACCENT)]
             .spacing(8)
             .align_y(iced::Alignment::Center);
@@ -1117,7 +1201,7 @@ impl App {
                 .padding(0)
                 .style(style::title_link)
                 .on_press(Message::OpenLink),
-            text(meta.join(" · ")).size(12).color(style::DIM),
+            text(self.story_meta(s)).size(12).color(style::DIM),
             Space::new().height(4),
             article_view::view(&self.article, self.font_size as f32, self.is_on(Toggle::Pictures).then_some(&self.pictures)),
         ]
@@ -1132,6 +1216,7 @@ impl App {
         let main = row![
             tool(if s.starred { "★ Gemerkt" } else { "☆ Merken" }, s.starred, Some(Message::ToggleStar)),
             tool("Aufschieben", false, Some(Message::Snooze)),
+            tool("Vorschau", false, Some(Message::OpenPreview)),
             tool("Teilen", self.show_share, Some(Message::ToggleShare)),
             tool("A−", false, self.font_step(-1)),
             tool("A+", false, self.font_step(1)),
