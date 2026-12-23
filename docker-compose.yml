@@ -4,6 +4,8 @@ services:
     image: rss-reader:latest
     container_name: rss-reader
     restart: unless-stopped
+    # Reicht das Stoppsignal weiter, sonst bricht Docker den Server erst nach 10 Sekunden hart ab.
+    init: true
     ports:
       - "7070:7070"
     volumes:

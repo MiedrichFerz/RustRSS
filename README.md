@@ -235,7 +235,10 @@ snooze_days = 3
 
 ### Homeserver in Betrieb nehmen
 - [ ] LXC auf Proxmox vorbereiten (`nesting`, `keyctl`, feste IP)
-- [ ] Docker-Image bauen und starten (noch ungetestet)
+- [x] Docker-Image bauen und starten (auf einem Mac mit ARM getestet: 166 MB groß, rund 10 MB Arbeitsspeicher)
+- [ ] Docker-Image auf dem LXC bauen und starten
+- [ ] „Gelesen“ zwischen Geräten abgleichen: Ein Sync fragt nur Artikel der letzten 24 Stunden erneut ab
+  (`overlap_hours`). Wer einen älteren Artikel auf dem PC liest, sieht ihn auf dem Mac weiter als ungelesen.
 - [ ] Auf dem Server bei NewsBlur anmelden und den ersten Sync abwarten
 - [ ] Token auf Windows-PC und Mac eintragen
 - [ ] Prüfen: Artikel kommen an, „gelesen“ und „gemerkt“ landen bei NewsBlur
