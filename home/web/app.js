@@ -166,11 +166,24 @@ const query = args => '/web/list?' + new URLSearchParams({ ...args, unread: unre
 const nothing = () => unreadOnly() ? 'Nichts Ungelesenes.' : 'Keine Artikel.';
 
 const views = {
-  overview(key) {
-    const period = setting('period', 'today');
-    top_.replaceChildren(heading('Überblick'), el('div', { class: 'chips' }, ...PERIODS.map(([id, name]) =>
+  async overview(key) {
+    const wanted = setting('period', 'today');
+    const paint = period => top_.replaceChildren(heading('Überblick'), el('div', { class: 'chips' }, ...PERIODS.map(([id, name]) =>
       chip(name, id === period, () => { localStorage.setItem('period', id); reload(); }))));
-    return showList(key, query({ view: 'overview', period }), nothing());
+    paint(wanted);
+    let list = await load(key, query({ view: 'overview', period: wanted }));
+    // Morgens gibt es für „Heute“ oft noch kein Thema, dann den nächstlängeren Zeitraum zeigen.
+    for (const period of wanted === 'today' ? ['3days', 'week'] : []) {
+      if (!list || list.data.items.length) break;
+      lists.delete(key);
+      list = await load(key, query({ view: 'overview', period }));
+      if (list) list.instead = period;
+    }
+    if (!list) return;
+    paint(list.instead || wanted);
+    showItems(list, 'Kein Thema, über das mehrere Blogs berichten. Einzelne Artikel stehen unter „Alle“.');
+    if (list.instead && list.data.items.length) main.prepend(el('p', { class: 'hint' }, 'Heute gibt es noch keine Themen, deshalb ein längerer Zeitraum.'));
+    scrollTo(0, list.scroll);
   },
   all(key) {
     top_.replaceChildren(heading('Alle Artikel'));

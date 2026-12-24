@@ -50,7 +50,7 @@ Alles außer der KI läuft auf einem LXC mit 1 Kern und 512 MB. Nur das Bauen de
 - [x] Der Server liefert eine schlanke Webseite: Überblick, Liste, Artikel, Blogs, Suche, gelesen und merken
 - [x] Einmalige Anmeldung mit Einmal-Code (`reader pair`) oder Server-Token, danach per Cookie
 - [x] Zum Startbildschirm hinzufügbar
-- [ ] HTTPS über `tailscale serve`
+- [x] HTTPS über `tailscale serve`
 
 ### 5. Danach
 - [ ] Volltexte auf dem Server vorab laden, je Blog einschaltbar

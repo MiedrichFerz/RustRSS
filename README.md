@@ -125,6 +125,16 @@ Regeln für Wörter wirken mit, angelegt werden sie in der App.
 Unterwegs geht das über Tailscale. Den Port nicht im Router freigeben, die Verbindung ist ohne weiteren Dienst davor
 nicht verschlüsselt. Bilder lädt das Handy direkt von den Blogs. Der Knopf „Teilen“ erscheint nur über HTTPS.
 
+**HTTPS über Tailscale:** auf einem Gerät im Tailnet, das den Homeserver erreicht (HTTPS-Zertifikate müssen im
+Tailnet eingeschaltet sein):
+```
+tailscale serve --bg --https=443 http://192.168.1.20:7070
+tailscale serve status              # zeigt die Adresse https://….ts.net
+tailscale serve --https=443 off     # wieder abschalten
+```
+Die Seite ist dann nur im eigenen Tailnet erreichbar, am Handy muss Tailscale verbunden sein. Für die neue Adresse
+einmal neu anmelden.
+
 ### Ohne Docker
 ```
 cargo build --release -p reader
@@ -286,7 +296,6 @@ snooze_days = 3
 - [ ] Vorschau im Alltag beobachten: Reste von Werbung oder fehlenden Text als Regel ergänzen
 
 ### Verbessern
-- [ ] Handy-Seite: HTTPS einrichten, siehe [PLAN.md](PLAN.md)
 - [ ] Tastenbelegung überarbeiten, eventuell einstellbar machen
 - [ ] Training (Like/Dislike für Autor, Tag, Titel) aus der App an NewsBlur senden
 - [ ] Bilder dauerhaft zwischenspeichern, bisher nur für die laufende Sitzung
