@@ -294,22 +294,43 @@ async function showStory(key, id) {
   const share = web(s.url) && navigator.share && el('button', {
     class: 'chip', onclick: () => navigator.share({ title: s.title, url: s.url }).catch(() => {}),
   }, 'Teilen');
+  const hint = el('p', { class: 'partial', role: 'status' }, 'Kompletter Artikel wird geladen …');
+  const body = el('div', {}, ...s.blocks.map(block).filter(Boolean));
+  hint.hidden = s.full;
   const source = web(s.url) && link(s.url, 'Im Browser öffnen');
   if (source) source.className = 'chip main';
   main.replaceChildren(el('article', {},
     el('div', { class: 'meta' }, s.blog),
     el('h1', {}, s.title),
     el('div', { class: 'meta' }, [new Date(s.published * 1000).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' }), s.author].filter(Boolean).join(' · ')),
-    ...s.blocks.map(block).filter(Boolean),
+    hint, body,
     el('div', { class: 'chips' }, source, share),
     s.similar.length > 0 && el('h2', {}, 'Ähnliche Artikel'),
     ...s.similar.map(o => el('p', {}, el('a', { href: '#story/' + encodeURIComponent(o.id) }, o.title)))));
   scrollTo(0, 0);
+  if (!s.full) loadFull(id, hint, body, mine);
 
   if (!s.read) {
     try { await act(s, 'read'); } catch (e) { failed(e); }
     if (mine === run) unread.paint();
   }
+}
+
+/** Ersetzt den Anriss durch den kompletten Artikel, sobald der Server ihn geladen hat. */
+async function loadFull(id, hint, body, mine) {
+  let note;
+  try {
+    const full = await api('/web/full?id=' + encodeURIComponent(id));
+    if (mine !== run) return;
+    if (full.blocks?.length) body.replaceChildren(...full.blocks.map(block).filter(Boolean));
+    note = full.note;
+  } catch (error) {
+    if (mine !== run) return;
+    if (error instanceof LoggedOut) return showLogin();
+    note = error.message;
+  }
+  hint.textContent = note || '';
+  hint.hidden = !note;
 }
 
 // ---------- Anmeldung und Ablauf ----------

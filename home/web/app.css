@@ -59,6 +59,7 @@ article pre { overflow-x: auto; background: var(--panel); border: 1px solid var(
 article code { background: var(--raised); border-radius: .25rem; padding: 0 .25rem; }
 article hr { border: 0; border-top: 1px solid var(--line); }
 .caption { color: var(--dim); font-size: .88rem; }
+article .partial { padding: .5rem .75rem; background: var(--raised); border-radius: .5rem; color: var(--dim); font-size: .9rem; }
 .quote { border-left: 3px solid var(--line); padding-left: .8rem; color: var(--dim); }
 .item { display: flex; gap: .5rem; }
 .item > :last-child { flex: 1; min-width: 0; margin: .25rem 0; }

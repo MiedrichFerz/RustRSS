@@ -3,10 +3,12 @@
 //! * `server`: `reader serve` läuft auf dem Homeserver, synchronisiert
 //!   regelmäßig mit NewsBlur und stellt seinen Cache im Heimnetz bereit.
 //! * `client`: Der Desktop nutzt den Homeserver als `FeedSource`.
+//! * `page`: lädt komplette Artikel von den Seiten der Blogs.
 //! * [`connect`]: wählt die Quelle – Homeserver, wenn eingerichtet und
 //!   erreichbar, sonst direkt NewsBlur. Ohne Homeserver läuft alles wie bisher.
 
 pub mod client;
+pub mod page;
 pub mod server;
 pub mod web;
 

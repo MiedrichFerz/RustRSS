@@ -9,16 +9,19 @@
 //!   GET  /web/nav          Blogs mit Zahl der ungelesenen Artikel
 //!   GET  /web/list         ?view=overview|all|starred|feed|search &period= &feed= &q= &unread=1
 //!   GET  /web/story?id=    ein Artikel in Bausteinen
+//!   GET  /web/full?id=     derselbe Artikel komplett, dafür lädt der Server die Seite des Blogs
 //!   POST /web/actions      wie /api/actions
 
 use anyhow::{anyhow, Result};
 use reader_core::digest::{self, short_name, teaser, Bundled, OVERVIEW_MARGIN};
+use reader_core::fulltext::{self, Known};
 use reader_core::text::decode_entities;
 use reader_core::{article, now, Db, Story, StoryFilter};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use tiny_http::{Header, Method, Request, Response};
 
+use crate::page::{self, Loaded, Reach};
 use crate::server::{constant_time_eq, random_once};
 
 pub type Reply = Response<std::io::Cursor<Vec<u8>>>;
@@ -137,6 +140,10 @@ pub fn json_reply(status: u16, body: &Value) -> Reply {
         .with_header(header("Cache-Control", "no-store"))
 }
 
+pub fn arg(query: &str, name: &str) -> String {
+    url::form_urlencoded::parse(query.as_bytes()).find(|(n, _)| n == name).map(|(_, v)| v.into_owned()).unwrap_or_default()
+}
+
 /// Abfragen nach der Anmeldung. `None` = gibt es nicht.
 pub fn data(db: &Db, method: &Method, path: &str, query: &str) -> Result<Option<Value>> {
     let args: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
@@ -231,7 +238,12 @@ fn item(s: &Story, blog: &str, gold: &HashSet<String>) -> Value {
 fn story(db: &Db, id: &str) -> Result<Option<Value>> {
     let Some(s) = db.story(id)? else { return Ok(None) };
     let blog = db.feeds()?.into_iter().find(|f| f.id == s.feed_id).map(|f| f.title).unwrap_or_default();
-    let html = db.full_text(id)?.unwrap_or_else(|| s.content.clone());
+    let title = decode_entities(&s.title);
+    let full = db.full_text(id)?;
+    let blocks = match &full {
+        Some(html) => fulltext::blocks(html, &s.url, &title),
+        None => article::parse(&s.content, &s.url),
+    };
     let similar: Vec<Value> = db
         .similar(id)?
         .iter()
@@ -240,15 +252,43 @@ fn story(db: &Db, id: &str) -> Result<Option<Value>> {
     Ok(Some(json!({
         "id": s.id,
         "blog": decode_entities(&blog),
-        "title": decode_entities(&s.title),
+        "title": title,
         "author": decode_entities(&s.author),
         "url": s.url,
         "published": s.published,
         "read": s.read,
         "starred": s.starred,
-        "blocks": article::parse(&html, &s.url),
+        "full": full.is_some(),
+        "blocks": blocks,
         "similar": similar,
     })))
+}
+
+/// Lädt den kompletten Artikel. Das kann dauern, deshalb gehört der Aufruf in einen eigenen Thread.
+pub fn full(db: &Db, id: &str) -> Result<Option<Value>> {
+    let Some(s) = db.story(id)? else { return Ok(None) };
+    if let Some(html) = db.full_text(id)? {
+        return Ok(Some(full_reply(&s, Ok(Loaded { html, note: None }))));
+    }
+    let known = Known { title: decode_entities(&s.title).to_string(), teaser: s.content.clone() };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let loaded = runtime.block_on(page::load(s.url.clone(), known, Reach::Public));
+    // Nur Vollständiges speichern, alles andere beim nächsten Mal neu versuchen.
+    if let Ok(Loaded { html, note: None }) = &loaded {
+        db.set_full_text(id, html)?;
+    }
+    Ok(Some(full_reply(&s, loaded)))
+}
+
+/// Ohne `blocks` bleibt es auf der Seite beim Anriss, `note` nennt den Grund.
+fn full_reply(s: &Story, loaded: Result<Loaded, String>) -> Value {
+    match loaded {
+        Ok(page) => json!({
+            "blocks": fulltext::blocks(&page.html, &s.url, &decode_entities(&s.title)),
+            "note": page.note,
+        }),
+        Err(note) => json!({ "blocks": null, "note": note }),
+    }
 }
 
 #[cfg(test)]

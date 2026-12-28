@@ -21,6 +21,7 @@ use reader_core::{rules::{Effect, RuleSync}, sync::sync, Config, Db};
 use reader_newsblur::NewsBlur;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -61,7 +62,8 @@ pub(crate) fn random_once(db: &Db, key: &str) -> Result<String> {
 }
 
 pub fn serve(cfg: &Config, opts: &ServeOptions) -> Result<()> {
-    let mut db = Db::open(&cfg.database_path()?)?;
+    let path = cfg.database_path()?;
+    let mut db = Db::open(&path)?;
     let token = token(&db)?;
     let server = Server::http(&opts.listen).map_err(|e| anyhow!("Kann {} nicht öffnen: {e}", opts.listen))?;
 
@@ -85,7 +87,7 @@ pub fn serve(cfg: &Config, opts: &ServeOptions) -> Result<()> {
     });
 
     for req in server.incoming_requests() {
-        let res = handle(&mut db, &token, req, &kick);
+        let res = handle(&mut db, &path, &token, req, &kick);
         if let Err(e) = res {
             eprintln!("Anfrage fehlgeschlagen: {e:#}");
         }
@@ -121,11 +123,24 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn handle(db: &mut Db, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -> Result<()> {
+fn handle(db: &mut Db, file: &Path, token: &str, mut req: Request, kick: &mpsc::Sender<()>) -> Result<()> {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     if let Some(page) = web::asset(path).filter(|_| *req.method() == Method::Get) {
         return Ok(req.respond(page)?);
+    }
+    if path == "/web/full" && web::from_page(&req) && web::logged_in(db, &req)? {
+        // Fremde Seiten antworten mal langsam, das soll andere Anfragen nicht aufhalten.
+        let (file, id) = (file.to_path_buf(), web::arg(query, "id"));
+        std::thread::spawn(move || {
+            let reply = match Db::open(&file).and_then(|db| web::full(&db, &id)) {
+                Ok(Some(v)) => web::json_reply(200, &v),
+                Ok(None) => web::json_reply(404, &serde_json::json!({ "error": "Nicht gefunden" })),
+                Err(e) => web::json_reply(500, &serde_json::json!({ "error": format!("{e:#}") })),
+            };
+            let _ = req.respond(reply);
+        });
+        return Ok(());
     }
     if path.starts_with("/web/") {
         let reply = handle_web(db, token, &mut req, path, query, kick)

@@ -85,6 +85,22 @@ fn phone_page_needs_login_and_shows_articles() {
     assert!(!one.to_string().contains("alert"));
     assert_eq!(json_of(get("/web/story?id=fehlt").header("Cookie", &cookie)).0, 404);
 
+    assert_eq!(one["full"], false);
+    // Komplette Artikel gibt es nur nach der Anmeldung, und nie von Adressen im Heimnetz.
+    assert_eq!(json_of(get("/web/full?id=1%3Aa")).0, 401);
+    assert_eq!(json_of(get("/web/full?id=fehlt").header("Cookie", &cookie)).0, 404);
+    let mut inside = story.clone();
+    (inside.id, inside.url) = ("1:b".into(), format!("{BASE}/"));
+    db.insert_story(&inside, false).unwrap();
+    db.set_read("1:b", true).unwrap();
+    let (_, full) = json_of(get("/web/full?id=1%3Ab").header("Cookie", &cookie));
+    assert!(full["blocks"].is_null() && full["note"].is_string(), "{full}");
+    db.set_full_text("1:a", "<p>Der ganze Text</p>").unwrap();
+    for path in ["/web/full?id=1%3Aa", "/web/story?id=1%3Aa"] {
+        let (_, full) = json_of(get(path).header("Cookie", &cookie));
+        assert_eq!(full["blocks"][0]["kind"]["Paragraph"][0]["text"], "Der ganze Text", "{path}");
+    }
+
     let actions = json!([{ "id": "1:a", "action": "read" }, { "id": "1:a", "action": "star" }]);
     assert_eq!(json_of(post("/web/actions", actions).header("Cookie", &cookie)).1["applied"], 2);
     let saved = db.story("1:a").unwrap().unwrap();

@@ -5,14 +5,13 @@ use crate::{article_view, slim_scroll, style, tool, App, Message, Toggle, BOLD};
 use iced::widget::{button, column, container, mouse_area, opaque, row, text, Space};
 use iced::{task, Alignment, Element, Fill, Task};
 use reader_core::article::Block;
-use reader_core::fulltext::{self, Known, More, Problem, MAX_PAGES};
+use reader_core::fulltext::{self, Known};
 use reader_core::text::decode_entities;
 use reader_core::Story;
-use std::collections::HashSet;
+use reader_home::page::{self, Loaded, Reach};
 use std::time::Duration;
 
 pub const PREVIEW_ID: &str = "preview";
-const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Kurze Pause vor dem Laden, damit schnelles Weiterblättern nichts anfordert.
 const DELAY: Duration = Duration::from_millis(250);
 
@@ -32,13 +31,6 @@ pub enum State {
     Partial(String),
 }
 
-/// Ergebnis des Ladens: bereinigtes HTML und ein Hinweis, falls etwas fehlt.
-#[derive(Debug, Clone)]
-pub struct Loaded {
-    pub html: String,
-    pub note: Option<String>,
-}
-
 impl Preview {
     /// Zeigt sofort den gespeicherten Volltext oder den Anriss und lädt den Rest nach.
     pub fn open(story: &Story, saved: Option<String>, teaser: &[Block]) -> (Self, Task<Message>) {
@@ -54,8 +46,12 @@ impl Preview {
         }
         let (id, url) = (story.id.clone(), story.url.clone());
         let known = Known { title: decode_entities(&story.title).to_string(), teaser: story.content.clone() };
+        let load = async move {
+            tokio::time::sleep(DELAY).await;
+            page::load(url, known, Reach::Anywhere).await
+        };
         let (task, handle) =
-            Task::perform(load(url, known), move |r| Message::PreviewLoaded(id.clone(), r)).abortable();
+            Task::perform(load, move |r| Message::PreviewLoaded(id.clone(), r)).abortable();
         preview.state = State::Loading;
         preview._running = Some(handle.abort_on_drop());
         (preview, task)
@@ -71,86 +67,6 @@ impl Preview {
             Err(e) => State::Partial(e),
         };
     }
-}
-
-async fn load(url: String, known: Known) -> Result<Loaded, String> {
-    tokio::time::sleep(DELAY).await;
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (compatible; rss-reader)")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut page = fetch(&client, &url, Some(known.clone())).await?;
-    let mut note = None;
-    if let More::Complete(all) = &page.more {
-        // Klappt das nicht, bleibt es bei der ersten Seite.
-        match fetch(&client, all, Some(known)).await {
-            Ok(complete) => page = fulltext::Page { more: More::None, ..complete },
-            Err(_) => note = Some("Weitere Seiten des Artikels gibt es nur im Browser.".into()),
-        }
-    }
-    let mut html = page.html;
-    let mut paywalled = page.paywalled;
-    let mut seen = HashSet::from([url]);
-    let mut more = page.more;
-    while let More::Next(next) = more {
-        if !seen.insert(next.clone()) {
-            break;
-        }
-        if seen.len() > MAX_PAGES {
-            note = Some(format!("Der Artikel hat mehr als {MAX_PAGES} Seiten, der Rest steht im Browser."));
-            break;
-        }
-        match fetch(&client, &next, None).await {
-            Ok(page) => {
-                html.push_str("<hr>");
-                html.push_str(&page.html);
-                paywalled |= page.paywalled;
-                more = page.more;
-            }
-            Err(_) => {
-                note = Some("Weitere Seiten ließen sich nicht laden, sie stehen im Browser.".into());
-                break;
-            }
-        }
-    }
-    if paywalled {
-        note = Some("Bezahlartikel: Hier steht nur der frei lesbare Teil.".into());
-    }
-    Ok(Loaded { html, note })
-}
-
-async fn fetch(client: &reqwest::Client, url: &str, known: Option<Known>) -> Result<fulltext::Page, String> {
-    let failed = |e: reqwest::Error| {
-        if let Some(status) = e.status() {
-            format!("Die Seite antwortet mit Fehler {}.", status.as_u16())
-        } else if e.is_timeout() {
-            "Die Seite antwortet nicht rechtzeitig.".into()
-        } else {
-            "Die Seite ist nicht erreichbar.".to_string()
-        }
-    };
-    let mut response = client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(failed)?;
-    let url = response.url().to_string();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(failed)? {
-        if bytes.len() + chunk.len() > MAX_BYTES {
-            return Err("Die Seite ist zu groß für die Vorschau.".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let parsed = tokio::task::spawn_blocking(move || {
-        // Ältere Seiten sind nicht UTF-8, sondern Latin-1.
-        let page = String::from_utf8(bytes).unwrap_or_else(|e| e.as_bytes().iter().map(|&b| char::from(b)).collect());
-        fulltext::extract(&page, &url, known.as_ref())
-    })
-    .await
-    .map_err(|_| "Die Seite ließ sich nicht auswerten.".to_string())?;
-    parsed.map_err(|p| match p {
-        Problem::Consent => "Die Seite verlangt erst eine Zustimmung zu Cookies und Werbung.".into(),
-        Problem::NotFound => "Auf der Seite ließ sich kein Artikeltext finden.".into(),
-    })
 }
 
 pub fn view<'a>(app: &'a App, preview: &'a Preview, story: &'a Story) -> Element<'a, Message> {

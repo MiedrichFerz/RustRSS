@@ -115,6 +115,10 @@ Der Homeserver liefert auch eine Webseite zum Lesen am Handy: Überblick, alle A
 Artikel lassen sich dort merken und als gelesen oder ungelesen markieren, das landet auf allen Geräten und bei NewsBlur.
 Regeln für Wörter wirken mit, angelegt werden sie in der App.
 
+Beim Öffnen eines Artikels erscheint sofort der Anriss, den kompletten Text lädt der Homeserver nach und speichert ihn.
+Danach ist er gleich da und über die Suche zu finden. Verlangt ein Blog erst eine Zustimmung zu Cookies oder Geld,
+steht ein Hinweis über dem Artikel. Adressen im Heimnetz ruft der Server dabei nicht auf.
+
 1. Einmal-Code auf dem Server anzeigen, er gilt 10 Minuten und für ein Gerät:
    ```
    docker compose exec reader reader pair

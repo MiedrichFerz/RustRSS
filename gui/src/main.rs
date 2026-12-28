@@ -21,7 +21,8 @@ use iced::widget::{
 };
 use iced::{event, font, time, window, Element, Event, Fill, Font, Subscription, Task, Theme};
 use pictures::{Picture, Pictures};
-use preview::{Loaded, Preview, State, PREVIEW_ID};
+use preview::{Preview, State, PREVIEW_ID};
+use reader_home::page::Loaded;
 use reader_core::article::{self, Block};
 use reader_core::digest::{self, short_name, teaser, OVERVIEW_MARGIN};
 use reader_core::text::decode_entities;
