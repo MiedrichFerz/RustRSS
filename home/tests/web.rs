@@ -101,6 +101,13 @@ fn phone_page_needs_login_and_shows_articles() {
         assert_eq!(full["blocks"][0]["kind"]["Paragraph"][0]["text"], "Der ganze Text", "{path}");
     }
 
+    // Vorabladen gilt für jeden Blog, bis man es abschaltet.
+    let feed = || json_of(get("/web/list?view=feed&feed=1").header("Cookie", &cookie)).1["preload"].clone();
+    assert_eq!(feed(), true);
+    assert_eq!(json_of(post("/web/preload", json!({ "feed": "1", "on": false }))).0, 401);
+    assert_eq!(json_of(post("/web/preload", json!({ "feed": "1", "on": false })).header("Cookie", &cookie)).0, 200);
+    assert_eq!(feed(), false);
+
     let actions = json!([{ "id": "1:a", "action": "read" }, { "id": "1:a", "action": "star" }]);
     assert_eq!(json_of(post("/web/actions", actions).header("Cookie", &cookie)).1["applied"], 2);
     let saved = db.story("1:a").unwrap().unwrap();

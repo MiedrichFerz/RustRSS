@@ -10,6 +10,7 @@
 //!   GET  /web/list         ?view=overview|all|starred|feed|search &period= &feed= &q= &unread=1
 //!   GET  /web/story?id=    ein Artikel in Bausteinen
 //!   GET  /web/full?id=     derselbe Artikel komplett, dafür lädt der Server die Seite des Blogs
+//!   POST /web/preload      {"feed": "...", "on": true} neue Artikel des Blogs vorab laden
 //!   POST /web/actions      wie /api/actions
 
 use anyhow::{anyhow, Result};
@@ -22,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use tiny_http::{Header, Method, Request, Response};
 
 use crate::page::{self, Loaded, Reach};
+use crate::preload;
 use crate::server::{constant_time_eq, random_once};
 
 pub type Reply = Response<std::io::Cursor<Vec<u8>>>;
@@ -195,7 +197,9 @@ fn list(db: &Db, args: &HashMap<String, String>) -> Result<Value> {
         }
         "feed" => {
             f.feed_id = Some(arg("feed").into());
-            (db.stories(&f)?, HashMap::new())
+            let mut reply = items(db, (db.stories(&f)?, HashMap::new()))?;
+            reply["preload"] = json!(preload::is_on(db, arg("feed"))?);
+            return Ok(reply);
         }
         _ => digest::bundle(db.stories(&f)?, &db.similar_ids()?),
     };
@@ -270,14 +274,19 @@ pub fn full(db: &Db, id: &str) -> Result<Option<Value>> {
     if let Some(html) = db.full_text(id)? {
         return Ok(Some(full_reply(&s, Ok(Loaded { html, note: None }))));
     }
+    let loaded = fetch_full(db, &s, Reach::Public)?;
+    Ok(Some(full_reply(&s, loaded)))
+}
+
+/// Lädt einen Artikel von der Seite des Blogs und speichert ihn, wenn er vollständig ist.
+pub(crate) fn fetch_full(db: &Db, s: &Story, reach: Reach) -> Result<Result<Loaded, String>> {
     let known = Known { title: decode_entities(&s.title).to_string(), teaser: s.content.clone() };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let loaded = runtime.block_on(page::load(s.url.clone(), known, Reach::Public));
-    // Nur Vollständiges speichern, alles andere beim nächsten Mal neu versuchen.
+    let loaded = runtime.block_on(page::load(s.url.clone(), known, reach));
     if let Ok(Loaded { html, note: None }) = &loaded {
-        db.set_full_text(id, html)?;
+        db.set_full_text(&s.id, html)?;
     }
-    Ok(Some(full_reply(&s, loaded)))
+    Ok(loaded)
 }
 
 /// Ohne `blocks` bleibt es auf der Seite beim Anriss, `note` nennt den Grund.

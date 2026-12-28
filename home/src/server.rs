@@ -26,7 +26,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::{web, SESSION_KEY};
+use crate::{preload, web, SESSION_KEY};
 
 const TOKEN_KEY: &str = "server_token";
 /// Zufällige Kennung dieser Datenbank, siehe `SharedRules`.
@@ -63,6 +63,7 @@ pub(crate) fn random_once(db: &Db, key: &str) -> Result<String> {
 
 pub fn serve(cfg: &Config, opts: &ServeOptions) -> Result<()> {
     let path = cfg.database_path()?;
+    let path_preload = path.clone();
     let mut db = Db::open(&path)?;
     let token = token(&db)?;
     let server = Server::http(&opts.listen).map_err(|e| anyhow!("Kann {} nicht öffnen: {e}", opts.listen))?;
@@ -74,15 +75,30 @@ pub fn serve(cfg: &Config, opts: &ServeOptions) -> Result<()> {
     // Sync-Thread: läuft alle `every_minutes` oder sofort, wenn angestoßen.
     let (kick, kicked) = mpsc::channel::<()>();
     let sync_cfg = cfg.clone();
+    let (synced, wait_synced) = mpsc::channel::<()>();
     let every = Duration::from_secs(opts.every_minutes.max(1) * 60);
     std::thread::spawn(move || loop {
         if let Err(e) = sync_once(&sync_cfg) {
             eprintln!("Sync fehlgeschlagen: {e:#}");
+        } else {
+            let _ = synced.send(());
         }
         // Warten; mehrere Anstöße kurz hintereinander zu einem zusammenfassen.
         if kicked.recv_timeout(every).is_ok() {
             std::thread::sleep(Duration::from_secs(5));
             while kicked.try_recv().is_ok() {}
+        }
+    });
+
+    // Eigener Thread, damit langsame Webseiten weder Sync noch Anfragen aufhalten.
+    std::thread::spawn(move || {
+        while wait_synced.recv().is_ok() {
+            while wait_synced.try_recv().is_ok() {}
+            match Db::open(&path_preload).and_then(|db| preload::run(&db)) {
+                Ok((0, 0)) => {}
+                Ok((loaded, failed)) => println!("Vorab geladen: {loaded} Artikel, {failed} nur als Anriss"),
+                Err(e) => eprintln!("Vorabladen fehlgeschlagen: {e:#}"),
+            }
         }
     });
 
@@ -240,6 +256,12 @@ fn handle_web(
             let n = apply_actions(db, &items)?;
             let _ = kick.send(());
             return Ok(web::json_reply(200, &serde_json::json!({ "applied": n })));
+        }
+        "/web/preload" if post => {
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let (Some(feed), Some(on)) = (body["feed"].as_str(), body["on"].as_bool()) else { return error(400, "Ungültige Anfrage") };
+            preload::set(db, feed, on)?;
+            return Ok(web::json_reply(200, &serde_json::json!({ "preload": on })));
         }
         _ => {}
     }

@@ -369,6 +369,7 @@ impl Db {
             "UPDATE stories SET title = ?2, author = ?3, url = ?4, content = ?5, tags = ?6,
                                 published = ?7, score = ?8,
                                 full_text = CASE WHEN title = ?2 AND content = ?5 THEN full_text END,
+                                full_tries = CASE WHEN title = ?2 AND content = ?5 THEN full_tries ELSE 0 END,
                                 starred = CASE WHEN ?10 THEN ?9 ELSE starred END
              WHERE id = ?1",
             params![
@@ -861,6 +862,24 @@ impl Db {
         Ok(())
     }
 
+    /// Ungelesene Artikel seit `since`, deren Volltext noch fehlt, die neuesten zuerst.
+    /// Nach zwei vergeblichen Versuchen bleiben sie außen vor.
+    pub fn without_full_text(&self, since: i64, limit: u32) -> Result<Vec<Story>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {STORY_COLS} FROM stories s
+             WHERE s.read = 0 AND s.muted = 0 AND s.newer_id IS NULL AND s.published >= ?1
+               AND s.full_text IS NULL AND s.full_tries < 2 AND s.url LIKE 'http%'
+             ORDER BY s.published DESC LIMIT ?2"
+        ))?;
+        let list = stmt.query_map(params![since, limit], story_from_row)?.collect::<Result<_, _>>()?;
+        Ok(list)
+    }
+
+    pub fn count_full_text_try(&self, id: &str) -> Result<()> {
+        self.conn.execute("UPDATE stories SET full_tries = full_tries + 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     // ---------- Doppelte und ähnliche Artikel ----------
 
     /// Sucht überholte Fassungen und ähnliche Artikel im ganzen Cache.
@@ -990,6 +1009,14 @@ fn migrate(conn: &Connection) -> Result<()> {
     )?;
     if !has_full_text {
         conn.execute_batch("ALTER TABLE stories ADD COLUMN full_text TEXT")?;
+    }
+    let has_tries: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('stories') WHERE name = 'full_tries'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_tries {
+        conn.execute_batch("ALTER TABLE stories ADD COLUMN full_tries INTEGER NOT NULL DEFAULT 0")?;
     }
     // Früher las der Index direkt aus `stories` und kannte beim Neuaufbau keine Volltexte.
     let has_search: bool = conn.query_row(

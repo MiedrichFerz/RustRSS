@@ -13,6 +13,7 @@ body {
 }
 button, input { font: inherit; color: inherit; }
 button { background: none; border: 0; cursor: pointer; touch-action: manipulation; }
+.slide button { touch-action: pan-y; }
 a { color: var(--accent); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
@@ -29,7 +30,18 @@ a { color: var(--accent); }
 .chip.on { background: #5a2c1f; border-color: var(--rust); color: var(--accent); }
 .main { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
 
-.row { display: flex; align-items: stretch; border-bottom: 1px solid var(--line); }
+.row { position: relative; overflow: hidden; border-bottom: 1px solid var(--line); }
+/* Senkrecht blättert der Browser, waagerecht wischt die Seite. */
+.slide { position: relative; display: flex; align-items: stretch; background: var(--bg); touch-action: pan-y; transition: transform .15s; }
+.members .slide { background: var(--panel); }
+.moving .slide { transition: none; user-select: none; -webkit-user-select: none; }
+.under { position: absolute; inset: 0; display: none; align-items: center; padding: 0 1rem; background: var(--raised); color: var(--dim); font-size: .9rem; }
+.moving .under { display: flex; }
+/* Schmal genug, dass der Text schon beim halben Wischen ganz zu sehen ist. */
+.under.right { padding-right: calc(100% - 5.5rem); }
+.under.left { padding-left: calc(100% - 5.5rem); justify-content: flex-end; text-align: right; }
+.under.ready { background: #5a2c1f; color: var(--accent); font-weight: 600; }
+@media (prefers-reduced-motion: reduce) { .slide { transition: none; } }
 .open { flex: 1; min-width: 0; display: block; text-align: left; padding: .8rem .9rem; }
 .open:active { background: var(--panel); }
 .meta { display: flex; gap: .4rem; align-items: center; color: var(--dim); font-size: .82rem; }

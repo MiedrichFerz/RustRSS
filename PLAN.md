@@ -54,6 +54,7 @@ Alles außer der KI läuft auf einem LXC mit 1 Kern und 512 MB. Nur das Bauen de
 - [x] Kompletter Artikel statt Anriss: Der Server lädt ihn beim Öffnen und speichert ihn
 
 ### 5. Danach
-- [ ] Volltexte auf dem Server vorab laden, je Blog einschaltbar
+- [x] Volltexte auf dem Server vorab laden, je Blog abschaltbar
+- [x] Wischgesten am Handy: gelesen und merken. Kein „alles gelesen“, das wäre dort zu leicht versehentlich ausgelöst
 - [ ] Optional: ein Satz per KI statt des Anrisses, zuerst nur für gebündelte Themen, nachts auf dem Server
 - [ ] Vorher testen: Qualität und Rechenzeit eines kleinen Modells an echten Themen, mit Obergrenze pro Nacht

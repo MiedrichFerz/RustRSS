@@ -78,14 +78,88 @@ function remember(id, change) {
 }
 
 async function act(story, action) {
+  await actAll([story], action);
+}
+
+async function actAll(stories, action) {
   const [name, value] = { read: ['read', true], unread: ['read', false], star: ['starred', true], unstar: ['starred', false] }[action];
-  await api('/web/actions', [{ id: story.id, action }]);
-  story[name] = value;
-  remember(story.id, { [name]: value });
+  await api('/web/actions', stories.map(s => ({ id: s.id, action })));
+  for (const s of stories) {
+    s[name] = value;
+    remember(s.id, { [name]: value });
+  }
   if (name === 'read') lists.delete('#feeds'); // Zahlen stimmen nicht mehr
 }
 
 // ---------- Listen ----------
+
+const SWIPE = 80;   // so weit muss der Finger, damit es zählt
+const EDGE = 24;    // am Rand gehört das Wischen dem Handy („Zurück“)
+/** Was zuletzt zusammen als gelesen markiert wurde, damit Zurückwischen genau das rückgängig macht. */
+const swiped = new WeakMap();
+
+/** Ein zugeklapptes Thema zählt als Ganzes, sonst nur der Artikel selbst. */
+function readTargets(s, more) {
+  const all = more?.getAttribute('aria-expanded') === 'false' ? [s, ...s.members] : [s];
+  const open = all.filter(x => !x.read);
+  return open.length
+    ? { action: 'read', stories: open, label: all.length > 1 ? 'Thema gelesen' : 'Gelesen' }
+    : { action: 'unread', stories: swiped.get(s) || [s], label: 'Ungelesen' };
+}
+
+/** Nach rechts wischen: gelesen, nach links: merken. */
+function swipe(node, slide, s, more) {
+  let start = null, dx = 0, moving = false, busy = false;
+  const label = el('span', { class: 'under', 'aria-hidden': 'true' });
+  node.prepend(label);
+  const plan = () => dx > 0 ? readTargets(s, more)
+    : { action: s.starred ? 'unstar' : 'star', stories: [s], label: s.starred ? 'Nicht merken' : 'Merken' };
+  const reset = () => {
+    start = null; dx = 0; moving = false;
+    node.classList.remove('moving');
+    slide.style.transform = '';
+  };
+  slide.addEventListener('pointerdown', e => {
+    if (busy || !e.isPrimary || e.pointerType === 'mouse' || e.clientX < EDGE || e.clientX > innerWidth - EDGE) return;
+    start = { x: e.clientX, y: e.clientY };
+  });
+  slide.addEventListener('pointermove', e => {
+    if (!start || !e.isPrimary) return;
+    dx = e.clientX - start.x;
+    if (!moving) {
+      if (Math.abs(e.clientY - start.y) > 10) return reset(); // blättern
+      if (Math.abs(dx) < 12) return;
+      moving = true;
+      slide.setPointerCapture(e.pointerId);
+      node.classList.add('moving');
+    }
+    label.textContent = plan().label;
+    label.className = `under ${dx > 0 ? 'right' : 'left'}${Math.abs(dx) >= SWIPE ? ' ready' : ''}`;
+    slide.style.transform = `translateX(${Math.max(-160, Math.min(160, dx))}px)`;
+  });
+  slide.addEventListener('pointercancel', reset);
+  slide.addEventListener('pointerup', async () => {
+    if (!moving) return reset();
+    const todo = Math.abs(dx) >= SWIPE ? plan() : null;
+    // Der Klick, der auf das Loslassen folgt, soll den Artikel nicht öffnen.
+    const swallow = e => { e.stopPropagation(); e.preventDefault(); };
+    node.addEventListener('click', swallow, { capture: true });
+    setTimeout(() => node.removeEventListener('click', swallow, { capture: true }), 50);
+    reset();
+    if (!todo) return;
+    busy = true;
+    try {
+      await actAll(todo.stories, todo.action);
+      if (todo.action === 'read') swiped.set(s, todo.stories); else if (todo.action === 'unread') swiped.delete(s);
+      const list = lists.get(shown);
+      // Themen neu zeichnen, damit auch die Berichte darunter den neuen Stand zeigen.
+      node.replaceWith(row(s, more));
+      const members = more?.closest('.row')?.nextElementSibling;
+      if (list && members?.classList.contains('members')) members.replaceChildren(...s.members.map(m => row(m)));
+    } catch (e) { failed(e); }
+    busy = false;
+  });
+}
 
 function row(s, more) {
   const open = el('button', { class: 'open', onclick: () => { location.hash = 'story/' + encodeURIComponent(s.id); } },
@@ -95,7 +169,10 @@ function row(s, more) {
     s.topic && el('span', { class: 'topic' }, s.topic),
     s.teaser && el('span', { class: 'teaser' }, s.teaser),
     s.blogs?.length > 1 && el('span', { class: 'blogs' }, `${s.blogs.length} Blogs: ${s.blogs.join(', ')}`));
-  return el('div', { class: `row${s.read ? ' read' : ''}${s.gold ? ' gold' : ''}` }, open, more);
+  const slide = el('div', { class: 'slide' }, open, more);
+  const node = el('div', { class: `row${s.read ? ' read' : ''}${s.gold ? ' gold' : ''}` }, slide);
+  swipe(node, slide, s, more);
+  return node;
 }
 
 function entry(s, expanded) {
@@ -209,7 +286,22 @@ const views = {
   },
   async feed(key, id) {
     top_.replaceChildren(heading(blogs.get(id) || 'Blog', { back: 'feeds' }));
-    await showList(key, query({ view: 'feed', feed: id }), nothing());
+    const list = await load(key, query({ view: 'feed', feed: id }));
+    if (!list) return;
+    const preload = chip('Vorab laden', list.data.preload, async () => {
+      preload.disabled = true;
+      try {
+        const on = (await api('/web/preload', { feed: id, on: !list.data.preload })).preload;
+        list.data.preload = on;
+        preload.className = on ? 'chip on' : 'chip';
+        preload.setAttribute('aria-pressed', String(on));
+        say(on ? 'Neue Artikel lädt der Server vorab komplett.' : 'Artikel lädt der Server erst beim Öffnen komplett.');
+      } catch (e) { failed(e); }
+      preload.disabled = false;
+    });
+    top_.append(el('div', { class: 'chips' }, preload));
+    showItems(list, nothing());
+    scrollTo(0, list.scroll);
   },
   async search(key, words) {
     const input = el('input', { type: 'search', placeholder: 'Artikel durchsuchen …', 'aria-label': 'Suche', enterkeyhint: 'search', value: words });

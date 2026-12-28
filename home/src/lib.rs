@@ -4,11 +4,13 @@
 //!   regelmäßig mit NewsBlur und stellt seinen Cache im Heimnetz bereit.
 //! * `client`: Der Desktop nutzt den Homeserver als `FeedSource`.
 //! * `page`: lädt komplette Artikel von den Seiten der Blogs.
+//! * `preload`: lädt neue Artikel auf dem Homeserver vorab.
 //! * [`connect`]: wählt die Quelle – Homeserver, wenn eingerichtet und
 //!   erreichbar, sonst direkt NewsBlur. Ohne Homeserver läuft alles wie bisher.
 
 pub mod client;
 pub mod page;
+pub mod preload;
 pub mod server;
 pub mod web;
 

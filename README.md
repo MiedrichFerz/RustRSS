@@ -115,8 +115,12 @@ Der Homeserver liefert auch eine Webseite zum Lesen am Handy: Überblick, alle A
 Artikel lassen sich dort merken und als gelesen oder ungelesen markieren, das landet auf allen Geräten und bei NewsBlur.
 Regeln für Wörter wirken mit, angelegt werden sie in der App.
 
-Beim Öffnen eines Artikels erscheint sofort der Anriss, den kompletten Text lädt der Homeserver nach und speichert ihn.
-Danach ist er gleich da und über die Suche zu finden. Verlangt ein Blog erst eine Zustimmung zu Cookies oder Geld,
+In den Listen geht das auch per Wischen: nach rechts gelesen oder ungelesen, nach links merken. Bei einem
+zugeklappten Thema gilt „gelesen“ für alle Berichte dazu, nochmaliges Wischen macht es rückgängig.
+
+Neue Artikel lädt der Homeserver nach jedem Sync vorab komplett, einen nach dem anderen (ungelesene der letzten drei
+Tage). Abschalten lässt sich das je Blog über „Vorab laden“ in der Liste des Blogs. Fehlt ein Text noch, erscheint
+beim Öffnen der Anriss, und der Server lädt ihn nach. Gespeicherte Texte findet auch die Suche. Verlangt ein Blog erst eine Zustimmung zu Cookies oder Geld,
 steht ein Hinweis über dem Artikel. Adressen im Heimnetz ruft der Server dabei nicht auf.
 
 1. Einmal-Code auf dem Server anzeigen, er gilt 10 Minuten und für ein Gerät:
@@ -313,4 +317,4 @@ snooze_days = 3
 - [ ] Gespeicherte Suchen
 - [ ] Benachrichtigung als weitere Wirkung einer Regel, vom Homeserver über ntfy
 - [ ] Feeds in der App hinzufügen und abbestellen, OPML-Import und -Export
-- [ ] Volltexte vorab laden, etwa für unterwegs
+- [ ] Seite fürs Handy auch ohne Verbindung lesen
