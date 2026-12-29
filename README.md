@@ -116,7 +116,8 @@ Artikel lassen sich dort merken und als gelesen oder ungelesen markieren, das la
 Regeln für Wörter wirken mit, angelegt werden sie in der App.
 
 In den Listen geht das auch per Wischen: nach rechts gelesen oder ungelesen, nach links merken. Bei einem
-zugeklappten Thema gilt „gelesen“ für alle Berichte dazu, nochmaliges Wischen macht es rückgängig.
+zugeklappten Thema gilt „gelesen“ für alle Berichte dazu. Ist „Ungelesen“ an, verschwindet Gelesenes sofort, „Rückgängig“
+holt es zurück. Hat ein Thema noch ungelesene Berichte, steht dort einer davon vorne.
 
 Neue Artikel lädt der Homeserver nach jedem Sync vorab komplett, einen nach dem anderen (ungelesene der letzten drei
 Tage). Abschalten lässt sich das je Blog über „Vorab laden“ in der Liste des Blogs. Fehlt ein Text noch, erscheint

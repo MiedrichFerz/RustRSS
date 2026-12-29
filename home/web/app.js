@@ -30,11 +30,12 @@ function el(tag, props = {}, ...children) {
 }
 
 let toastTimer;
-function say(text) {
-  toast.textContent = text;
+function say(text, undo) {
+  const hide = () => { toast.hidden = true; };
+  toast.replaceChildren(text, ...(undo ? [el('button', { onclick: () => { hide(); undo(); } }, 'Rückgängig')] : []));
   toast.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
+  toastTimer = setTimeout(hide, undo ? 6000 : 3500);
 }
 
 class LoggedOut extends Error {}
@@ -152,10 +153,22 @@ function swipe(node, slide, s, more) {
       await actAll(todo.stories, todo.action);
       if (todo.action === 'read') swiped.set(s, todo.stories); else if (todo.action === 'unread') swiped.delete(s);
       const list = lists.get(shown);
+      if (list?.unread) {
+        redraw(list);
+        if (todo.action === 'read') {
+          say(todo.label, async () => {
+            try {
+              await actAll(todo.stories, 'unread');
+              if (lists.get(shown) === list) redraw(list);
+            } catch (e) { failed(e); }
+          });
+        }
+        return;
+      }
       // Themen neu zeichnen, damit auch die Berichte darunter den neuen Stand zeigen.
       node.replaceWith(row(s, more));
       const members = more?.closest('.row')?.nextElementSibling;
-      if (list && members?.classList.contains('members')) members.replaceChildren(...s.members.map(m => row(m)));
+      if (members?.classList.contains('members')) members.replaceChildren(...s.members.map(m => row(m)));
     } catch (e) { failed(e); }
     busy = false;
   });
@@ -193,10 +206,32 @@ function entry(s, expanded) {
   return [row(s, more), members];
 }
 
-function showItems({ data, expanded }, empty) {
-  main.replaceChildren(...(data.items.length
-    ? data.items.flatMap(s => entry(s, expanded))
+/** Bei „Ungelesen“ steht ein ungelesener Bericht für das Thema, der gelesene rutscht darunter. */
+function unreadFirst(s, expanded) {
+  const next = s.read && s.members?.find(m => !m.read);
+  if (!next) return s;
+  Object.assign(next, { topic: s.topic, blogs: s.blogs, members: [s, ...s.members.filter(m => m !== next)] });
+  for (const name of ['topic', 'blogs', 'members']) delete s[name];
+  if (expanded.delete(s.id)) expanded.add(next.id);
+  return next;
+}
+
+function showItems(list, empty) {
+  list.empty = empty;
+  const { data, expanded } = list;
+  if (list.unread) data.items = data.items.map(s => unreadFirst(s, expanded));
+  // Ganz Gelesenes bleibt in den Daten, damit „Rückgängig“ es an derselben Stelle zeigt.
+  const items = list.unread ? data.items.filter(s => !s.read) : data.items;
+  main.replaceChildren(...(items.length
+    ? items.flatMap(s => entry(s, expanded))
     : [el('p', { class: 'note' }, empty)]));
+  if (list.instead && items.length) main.prepend(el('p', { class: 'hint' }, 'Heute gibt es noch keine Themen, deshalb ein längerer Zeitraum.'));
+}
+
+function redraw(list) {
+  const y = scrollY;
+  showItems(list, list.empty);
+  scrollTo(0, y);
 }
 
 function chip(text, on, onclick) {
@@ -227,7 +262,7 @@ async function load(key, path) {
     main.replaceChildren(el('p', { class: 'note' }, 'Wird geladen …'));
     const data = await api(path);
     if (mine !== run) return null;
-    lists.set(key, { data, expanded: new Set(), scroll: 0 });
+    lists.set(key, { data, unread: path.endsWith('&unread=1') && !/[?&]view=(starred|search)&/.test(path), expanded: new Set(), scroll: 0 });
   }
   return lists.get(key);
 }
@@ -259,7 +294,6 @@ const views = {
     if (!list) return;
     paint(list.instead || wanted);
     showItems(list, 'Kein Thema, über das mehrere Blogs berichten. Einzelne Artikel stehen unter „Alle“.');
-    if (list.instead && list.data.items.length) main.prepend(el('p', { class: 'hint' }, 'Heute gibt es noch keine Themen, deshalb ein längerer Zeitraum.'));
     scrollTo(0, list.scroll);
   },
   all(key) {
