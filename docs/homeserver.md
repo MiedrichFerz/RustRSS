@@ -68,7 +68,8 @@ holt es zurück. Hat ein Thema noch ungelesene Berichte, steht dort einer davon 
 Neue Artikel lädt der Homeserver nach jedem Sync vorab komplett, einen nach dem anderen (ungelesene der letzten drei
 Tage). Abschalten lässt sich das je Blog über „Vorab laden“ in der Liste des Blogs. Fehlt ein Text noch, erscheint
 beim Öffnen der Anriss, und der Server lädt ihn nach. Gespeicherte Texte findet auch die Suche. Verlangt ein Blog
-erst eine Zustimmung zu Cookies oder Geld, steht ein Hinweis über dem Artikel. Adressen im Heimnetz ruft der Server
+erst eine Zustimmung zu Cookies oder Geld, steht ein Hinweis über dem Artikel. Solche Artikel kann die App am
+Rechner laden und an den Server geben, siehe [Bedienung](bedienung.md#seiten-mit-cookie-abfrage). Adressen im Heimnetz ruft der Server
 dabei nicht auf.
 
 1. Einmal-Code auf dem Server anzeigen, er gilt 10 Minuten und für ein Gerät:

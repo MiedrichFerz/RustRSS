@@ -11,6 +11,7 @@
 //!   POST /api/stories   ["id", ...] liefert genau diese Artikel
 //!   POST /api/rules     Regeln eines Geräts einarbeiten, liefert den gemeinsamen Stand
 //!   POST /api/mutes     dasselbe für ältere Geräte, die nur Stummschalten kennen
+//!   POST /api/full_text {"id": "...", "html": "..."} Volltext, den nur das Gerät laden konnte
 //!   POST /api/actions   [{"id": "...", "action": "read|unread|star|unstar"}]
 //!
 //! Aktionen der Clients landen in der Outbox des Servers und gehen beim
@@ -208,6 +209,15 @@ fn handle(db: &mut Db, file: &Path, token: &str, mut req: Request, kick: &mpsc::
                         Ok((200, serde_json::to_string(&shared)?))
                     }),
                 Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }).to_string())),
+            }
+        }
+        (Method::Post, "/api/full_text") => {
+            let mut body = String::new();
+            req.as_reader().take(MAX_BODY).read_to_string(&mut body)?;
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            match (body["id"].as_str(), body["html"].as_str()) {
+                (Some(id), Some(html)) => db.set_full_text(id, html).map(|_| (200, r#"{"ok":true}"#.into())),
+                _ => Ok((400, r#"{"error":"id oder html fehlt"}"#.into())),
             }
         }
         (Method::Post, "/api/actions") => {

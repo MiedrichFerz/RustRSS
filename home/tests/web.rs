@@ -101,6 +101,13 @@ fn phone_page_needs_login_and_shows_articles() {
         assert_eq!(full["blocks"][0]["kind"]["Paragraph"][0]["text"], "Der ganze Text", "{path}");
     }
 
+    // Was nur ein Gerät laden konnte, kommt mit dem Token herein und erscheint am Handy.
+    let home = reader_home::HomeClient::new(&reader_core::config::HomeServer { url: BASE.into(), token: token.clone() }).unwrap();
+    home.push_full_text("1:b", "<p>Vom Rechner</p>").unwrap();
+    let (_, pushed) = json_of(get("/web/story?id=1%3Ab").header("Cookie", &cookie));
+    assert_eq!((&pushed["full"], &pushed["blocks"][0]["kind"]["Paragraph"][0]["text"]), (&json!(true), &json!("Vom Rechner")));
+    assert_eq!(post("/api/full_text", json!({ "id": "1:b", "html": "x" })).header("Cookie", &cookie).send().unwrap().status(), 401);
+
     // Vorabladen gilt für jeden Blog, bis man es abschaltet.
     let feed = || json_of(get("/web/list?view=feed&feed=1").header("Cookie", &cookie)).1["preload"].clone();
     assert_eq!(feed(), true);

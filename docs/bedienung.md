@@ -37,9 +37,24 @@ Artikel, `↑` / `↓` scrollen, Leertaste oder Esc schließen.
 
 - Mehrseitige Artikel werden zusammengesetzt (bis 12 Seiten).
 - Der Text bleibt im Cache, ist also offline lesbar und durchsuchbar, bis der Artikel sich ändert oder aufgeräumt wird.
-- Geladen wird nur beim Öffnen der Vorschau, Skripte der Webseite laufen nie.
-- Bezahlartikel zeigen nur den freien Teil. Seiten, die erst eine Zustimmung zu Cookies verlangen (z. B. Golem.de),
-  bleiben beim Anriss.
+- Geladen wird nur beim Öffnen der Vorschau, Skripte der Webseite laufen dabei nicht. Ausnahme sind Seiten mit
+  Cookie-Abfrage, siehe unten.
+- Bezahlartikel zeigen nur den freien Teil.
+
+### Seiten mit Cookie-Abfrage
+Manche Seiten (z. B. Golem.de) zeigen Artikel erst, wenn man Cookies und Werbung zustimmt oder ein Abo hat. Auf dem Mac
+und unter Windows steht dann in der Vorschau der Knopf „Abfrage öffnen“:
+
+1. Ein eigenes Browserfenster zeigt die echte Abfrage. Die App klickt dort nichts an, du entscheidest selbst.
+2. Nach der Zustimmung oder Anmeldung lädt der Artikel in der Vorschau. Weitere Artikel der Seite holt das Fenster
+   unsichtbar.
+
+Wer zustimmt, erlaubt der Seite und ihren Werbepartnern das Tracking in diesem Fenster. Die Cookies liegen getrennt von
+anderen Browsern und lassen sich in den Einstellungen löschen, danach fragt die Seite wieder. Mit Homeserver landet der
+Text auch dort und ist am Handy lesbar.
+
+„Neue Artikel vorab laden“ in den Einstellungen holt nach jedem Sync ungelesene Artikel der letzten drei Tage, aber nur
+von freigegebenen Seiten und solange die App läuft. Anfangs ist das aus. Linux zeigt bei solchen Seiten nur den Anriss.
 
 Die Regeln zum Bereinigen stehen oben in `core/src/fulltext.rs`.
 

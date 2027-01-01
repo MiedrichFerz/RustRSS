@@ -1,14 +1,14 @@
 //! Schnellvorschau: lädt den kompletten Artikel von der Webseite und zeigt ihn
 //! in einem Fenster über der Oberfläche.
 
-use crate::{article_view, slim_scroll, style, tool, App, Message, Toggle, BOLD};
+use crate::{article_view, browser, slim_scroll, style, tool, App, Message, Toggle, BOLD};
 use iced::widget::{button, column, container, mouse_area, opaque, row, text, Space};
 use iced::{task, Alignment, Element, Fill, Task};
 use reader_core::article::Block;
 use reader_core::fulltext::{self, Known};
 use reader_core::text::decode_entities;
-use reader_core::Story;
-use reader_home::page::{self, Loaded, Reach};
+use reader_core::{Config, Story};
+use reader_home::page::{self, Loaded, Reach, CONSENT};
 use std::time::Duration;
 
 pub const PREVIEW_ID: &str = "preview";
@@ -26,6 +26,8 @@ pub struct Preview {
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
     Loading,
+    /// Im Browserfenster steht die Abfrage der Seite und wartet auf eine Antwort.
+    Asking,
     Full,
     /// Nur ein Teil oder der Anriss, mit Begründung.
     Partial(String),
@@ -33,7 +35,8 @@ pub enum State {
 
 impl Preview {
     /// Zeigt sofort den gespeicherten Volltext oder den Anriss und lädt den Rest nach.
-    pub fn open(story: &Story, saved: Option<String>, teaser: &[Block]) -> (Self, Task<Message>) {
+    /// Mit `browser` lädt das Browserfenster, weil die Seite eine Abfrage davorstellt.
+    pub fn open(story: &Story, saved: Option<String>, teaser: &[Block], browser: Option<Config>) -> (Self, Task<Message>) {
         let mut preview =
             Self { story_id: story.id.clone(), blocks: teaser.to_vec(), state: State::Full, _running: None };
         if let Some(html) = saved {
@@ -43,6 +46,9 @@ impl Preview {
         if !crate::share::is_web_link(&story.url) {
             preview.state = State::Partial("Der Artikel hat keinen gültigen Weblink.".into());
             return (preview, Task::none());
+        }
+        if let Some(cfg) = browser {
+            return preview.with_browser(cfg, story, false);
         }
         let (id, url) = (story.id.clone(), story.url.clone());
         let known = Known { title: decode_entities(&story.title).to_string(), teaser: story.content.clone() };
@@ -55,6 +61,23 @@ impl Preview {
         preview.state = State::Loading;
         preview._running = Some(handle.abort_on_drop());
         (preview, task)
+    }
+
+    /// Öffnet das Browserfenster, damit sich die Abfrage der Seite beantworten lässt.
+    pub fn ask(self, cfg: Config, story: &Story) -> (Self, Task<Message>) {
+        self.with_browser(cfg, story, true)
+    }
+
+    fn with_browser(mut self, cfg: Config, story: &Story, ask: bool) -> (Self, Task<Message>) {
+        let (id, story) = (story.id.clone(), story.clone());
+        let load = async move {
+            tokio::time::sleep(DELAY).await;
+            tokio::task::spawn_blocking(move || browser::fetch(&cfg, &story, ask)).await.unwrap_or_else(|e| Err(e.to_string()))
+        };
+        let (task, handle) = Task::perform(load, move |r| Message::PreviewLoaded(id.clone(), r)).abortable();
+        self.state = if ask { State::Asking } else { State::Loading };
+        self._running = Some(handle.abort_on_drop());
+        (self, task)
     }
 
     pub fn loaded(&mut self, story: &Story, result: Result<Loaded, String>) {
@@ -91,11 +114,14 @@ pub fn view<'a>(app: &'a App, preview: &'a Preview, story: &'a Story) -> Element
     .max_width(760);
     let note = match &preview.state {
         State::Loading => Some("Kompletter Artikel wird geladen …"),
+        State::Asking => Some("Die Seite fragt im neuen Fenster nach Cookies. Deine Antwort dort entscheidet, danach lädt der Artikel hier."),
         State::Partial(note) => Some(note.as_str()),
         State::Full => None,
     };
     if let Some(note) = note {
-        content = content.push(container(text(note).size(13)).padding([8, 12]).width(Fill).style(style::keycap));
+        let ask = (browser::SUPPORTED && note == CONSENT).then(|| tool("Abfrage öffnen", false, Some(Message::AskConsent)));
+        let line = row![text(note).size(13).width(Fill)].push(ask).spacing(12).align_y(Alignment::Center);
+        content = content.push(container(line).padding([8, 12]).width(Fill).style(style::keycap));
     }
     let pictures = app.is_on(Toggle::Pictures).then_some(&app.pictures);
     content = content

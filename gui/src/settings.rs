@@ -1,6 +1,6 @@
 //! Einstellungen: Schalter, Werte und der Dialog dazu.
 
-use crate::{keycap_button, slim, style, tool, App, Dialog, Message, BOLD};
+use crate::{browser, keycap_button, slim, style, tool, App, Dialog, Message, BOLD};
 use iced::widget::{column, container, row, scrollable, text, Space};
 use iced::{Alignment, Element, Fill};
 use reader_core::Config;
@@ -28,16 +28,19 @@ pub enum Toggle {
     Similar,
     Bundle,
     KeepStarred,
+    /// Seiten mit Cookie-Abfrage über das Browserfenster vorab laden.
+    BrowserPreload,
 }
 
 impl Toggle {
-    pub const ALL: [Toggle; 6] = [
+    pub const ALL: [Toggle; 7] = [
         Toggle::UnreadOnly,
         Toggle::Pictures,
         Toggle::HideOutdated,
         Toggle::Similar,
         Toggle::Bundle,
         Toggle::KeepStarred,
+        Toggle::BrowserPreload,
     ];
 
     /// Schlüssel in der Datenbank; `None` = steht in der Config-Datei.
@@ -49,7 +52,12 @@ impl Toggle {
             Toggle::Similar => Some("gui_similar"),
             Toggle::Bundle => Some("gui_bundle"),
             Toggle::KeepStarred => None,
+            Toggle::BrowserPreload => Some("gui_browser_preload"),
         }
+    }
+
+    pub fn default_on(self) -> bool {
+        self != Toggle::BrowserPreload
     }
 }
 
@@ -119,6 +127,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let scale = stepper(format!("{} %", app.scale), scale(false), scale(true));
     let path = Config::path().map(|p| p.display().to_string()).unwrap_or_default();
     let manage_rules = tool("Verwalten", false, Some(Message::Dialog(Some(Dialog::Rules))));
+    let sites = browser::SUPPORTED.then(|| {
+        let answered = app.browser_hosts.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+        let hint = if answered.is_empty() { "Noch keine Seite freigegeben, das geht in der Vorschau".into() } else { format!("Freigegeben: {answered}") };
+        let clear = tool("Cookies löschen", false, (!answered.is_empty()).then_some(Message::ClearBrowser));
+        column![
+            section("Seiten mit Cookie-Abfrage"),
+            line("Eigenes Browserfenster", hint, clear),
+            toggle(Toggle::BrowserPreload, "Neue Artikel vorab laden", "Nur freigegebene Seiten, auch fürs Handy über den Homeserver"),
+        ]
+        .spacing(14)
+    });
     let content = column![
         section("Darstellung"),
         line("Skalierung", "Für die ganze Oberfläche, gilt nur auf diesem Gerät", scale),
@@ -130,15 +149,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
         toggle(Toggle::UnreadOnly, "Gelesenes ausblenden", "Auch Blogs ohne neue Artikel verschwinden"),
         toggle(Toggle::Pictures, "Bilder laden", "Ausgeschaltet stehen dort nur Links"),
         line("Regeln für Wörter", "Artikel ausblenden, hervorheben oder merken", manage_rules),
-        section("Synchronisierung"),
+    ]
+    .push(sites)
+    .push(section("Synchronisierung"))
+    .extend([
         number(Number::SyncInterval, "Automatisch alle", "Solange die App läuft"),
         number(Number::SnoozeDays, "Aufschieben um", "So lange verschwindet ein aufgeschobener Artikel"),
         section("Aufbewahrung"),
         number(Number::UnreadDays, "Ungelesenes behalten", "Ältere Artikel löscht der nächste Sync"),
         number(Number::ReadDays, "Gelesenes behalten", "Gerechnet ab dem Lesen"),
         toggle(Toggle::KeepStarred, "Gemerktes nie löschen", "Unabhängig vom Alter"),
-        text(format!("Config-Datei: {path}")).size(11).color(style::DIM),
-    ]
+        text(format!("Config-Datei: {path}")).size(11).color(style::DIM).into(),
+    ])
     .spacing(14)
     .padding(iced::padding::right(16));
     scrollable(content).direction(slim()).style(style::scroll).into()
@@ -148,7 +170,7 @@ fn section(title: &str) -> Element<'_, Message> {
     container(text(title).size(13).font(BOLD).color(style::ACCENT)).padding(iced::padding::top(6)).into()
 }
 
-fn line<'a>(title: &'a str, hint: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
+fn line<'a>(title: &'a str, hint: impl text::IntoFragment<'a>, control: Element<'a, Message>) -> Element<'a, Message> {
     let label = column![text(title).size(14), text(hint).size(12).color(style::DIM)].spacing(3).width(Fill);
     row![label, control].spacing(16).align_y(Alignment::Center).into()
 }

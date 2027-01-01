@@ -41,6 +41,13 @@ impl HomeClient {
         Ok(())
     }
 
+    /// Gibt einen Volltext weiter, den der Server selbst nicht laden kann.
+    pub fn push_full_text(&self, id: &str, html: &str) -> Result<()> {
+        let body = serde_json::json!({ "id": id, "html": html });
+        self.req(self.http.post(format!("{}/api/full_text", self.base)).json(&body))?;
+        Ok(())
+    }
+
     fn post_actions(&self, items: Vec<ActionItem>) -> Result<()> {
         self.req(self.http.post(format!("{}/api/actions", self.base)).json(&items))?;
         Ok(())

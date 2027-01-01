@@ -3,6 +3,7 @@
 
 use reader_core::fulltext::{self, Known, More, Problem, MAX_PAGES};
 use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -11,8 +12,11 @@ use url::{Host, Url};
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
 
+/// Meldung, wenn die Seite erst eine Entscheidung zu Cookies verlangt.
+pub const CONSENT: &str = "Die Seite verlangt erst eine Zustimmung zu Cookies und Werbung.";
+
 /// Ergebnis des Ladens: bereinigtes HTML und ein Hinweis, falls etwas fehlt.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Loaded {
     pub html: String,
     pub note: Option<String>,
@@ -94,11 +98,23 @@ pub async fn load(url: String, known: Known, reach: Reach) -> Result<Loaded, Str
         client = client.dns_resolver(std::sync::Arc::new(PublicDns)).no_proxy();
     }
     let client = client.build().map_err(|e| e.to_string())?;
-    let mut page = fetch(&client, &url, reach, Some(known.clone())).await?;
+    join(url, known, move |url, known| {
+        let client = client.clone();
+        async move { fetch(&client, &url, reach, known).await }
+    })
+    .await
+}
+
+/// Setzt einen Artikel aus seinen Seiten zusammen, `fetch` lädt eine davon.
+pub async fn join<F>(url: String, known: Known, fetch: impl Fn(String, Option<Known>) -> F) -> Result<Loaded, String>
+where
+    F: Future<Output = Result<fulltext::Page, String>>,
+{
+    let mut page = fetch(url.clone(), Some(known.clone())).await?;
     let mut note = None;
     if let More::Complete(all) = &page.more {
         // Klappt das nicht, bleibt es bei der ersten Seite.
-        match fetch(&client, all, reach, Some(known)).await {
+        match fetch(all.clone(), Some(known)).await {
             Ok(complete) => page = fulltext::Page { more: More::None, ..complete },
             Err(_) => note = Some("Weitere Seiten des Artikels gibt es nur im Browser.".into()),
         }
@@ -115,7 +131,7 @@ pub async fn load(url: String, known: Known, reach: Reach) -> Result<Loaded, Str
             note = Some(format!("Der Artikel hat mehr als {MAX_PAGES} Seiten, der Rest steht im Browser."));
             break;
         }
-        match fetch(&client, &next, reach, None).await {
+        match fetch(next, None).await {
             Ok(page) => {
                 html.push_str("<hr>");
                 html.push_str(&page.html);
@@ -164,7 +180,7 @@ async fn fetch(client: &reqwest::Client, url: &str, reach: Reach, known: Option<
     .await
     .map_err(|_| "Die Seite ließ sich nicht auswerten.".to_string())?;
     parsed.map_err(|p| match p {
-        Problem::Consent => "Die Seite verlangt erst eine Zustimmung zu Cookies und Werbung.".into(),
+        Problem::Consent => CONSENT.into(),
         Problem::NotFound => "Auf der Seite ließ sich kein Artikeltext finden.".into(),
     })
 }

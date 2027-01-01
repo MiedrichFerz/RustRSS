@@ -18,9 +18,7 @@ bewusst nicht, das wäre dort zu leicht versehentlich ausgelöst.
 - [ ] Wischen am Handy: löst es zu leicht oder zu schwer aus?
 
 ## Verbessern
-- [ ] Golem.de: Vorschau zeigt nur den Anriss, weil die Seite eine Zustimmung zu Cookies verlangt. Ein Versuch auf dem
-  Mac hat geklappt: Der Nutzer beantwortet die Abfrage selbst in einem eigenen Browserfenster, danach lädt es die
-  Artikel. Windows ist noch ungeprüft
+- [ ] Browserfenster für Seiten mit Cookie-Abfrage (Golem.de) unter Windows testen
 - [ ] Tastenbelegung überarbeiten, eventuell einstellbar machen
 - [ ] Training (Like/Dislike für Autor, Tag, Titel) aus der App an NewsBlur senden
 - [ ] Bilder dauerhaft zwischenspeichern, bisher nur für die laufende Sitzung

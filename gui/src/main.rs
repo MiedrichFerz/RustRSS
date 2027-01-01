@@ -2,6 +2,7 @@
 //! Komplett per Tastatur bedienbar (siehe `SHORTCUTS`).
 
 mod article_view;
+mod browser;
 mod bundles;
 mod rules;
 mod overview;
@@ -29,7 +30,7 @@ use reader_core::text::decode_entities;
 use reader_core::{now, sync::sync, Config, Db, Feed, Sort, Story, StoryFilter, DEFAULT_LIMIT};
 use bundles::Bundles;
 use overview::Period;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use reader_newsblur::NewsBlur;
 use std::time::Duration;
 
@@ -101,6 +102,9 @@ const SYNC_TURN: Duration = Duration::from_millis(1100);
 const SYNC_FRAMES: usize = 36;
 
 fn main() -> iced::Result {
+    if browser::is_window() {
+        return Ok(());
+    }
     iced::application(App::boot, App::update, App::view)
         .title(App::title)
         .subscription(App::subscription)
@@ -206,6 +210,10 @@ struct App {
     last_visit: i64,
     /// Skalierung der ganzen Oberfläche in Prozent, zusätzlich zu der des Systems.
     scale: u32,
+    /// Seiten, deren Cookie-Abfrage im Browserfenster beantwortet ist.
+    browser_hosts: BTreeSet<String>,
+    /// Das Browserfenster lädt gerade Artikel vorab.
+    preloading: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +235,10 @@ enum Message {
     OpenPreview,
     ClosePreview,
     PreviewLoaded(String, Result<Loaded, String>),
+    AskConsent,
+    BrowserPreloaded(Result<usize, String>),
+    ClearBrowser,
+    BrowserCleared(Result<(), String>),
     ToggleBundle(String),
     ToggleSimilar,
     OpenSimilar(usize),
@@ -258,7 +270,7 @@ impl App {
         let logged_in = !reader_home::needs_login(&cfg, &db);
         let sliders = Toggle::ALL.map(|t| {
             Slider::new(match t.key() {
-                Some(key) => db.get_kv(key).ok().flatten().as_deref() != Some("0"),
+                Some(key) => db.get_kv(key).ok().flatten().map_or(t.default_on(), |v| v != "0"),
                 None => cfg.retention.keep_starred,
             })
         });
@@ -267,7 +279,10 @@ impl App {
         let scale = db.get_kv(SCALE_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(settings::SCALE_DEFAULT);
         let (period, last_visit) = (Period::load(&db), overview::start_visit(&db, now()));
         let expanded = overview::load_expanded(&db);
+        let browser_hosts = browser::hosts(&db);
         let mut app = App {
+            browser_hosts,
+            preloading: false,
             cfg,
             db,
             screen: if logged_in {
@@ -706,14 +721,7 @@ impl App {
         self.now = self.sync_started;
         self.status = "Synchronisiere …".into();
         let cfg = self.cfg.clone();
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || run_sync(&cfg))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-            },
-            Message::Synced,
-        )
+        in_background(move || run_sync(&cfg), Message::Synced)
     }
 
     fn toggle_read(&mut self) {
@@ -918,6 +926,7 @@ impl App {
                 self.reload_keeping_open();
                 Task::none()
             }
+            Toggle::BrowserPreload => self.preload_browser(),
             Toggle::Similar | Toggle::KeepStarred => Task::none(),
         }
     }
@@ -951,10 +960,32 @@ impl App {
         };
         let Some(story) = self.selected() else { return select };
         let saved = self.db.full_text(&story.id).ok().flatten();
-        let (preview, load) = Preview::open(story, saved, &self.article);
+        let answered = browser::host(&story.url).is_some_and(|h| self.browser_hosts.contains(&h));
+        let browser = (browser::SUPPORTED && answered).then(|| self.cfg.clone());
+        let (preview, load) = Preview::open(story, saved, &self.article, browser);
         self.preview = Some(preview);
         let top = operation::snap_to(PREVIEW_ID, RelativeOffset::START);
         Task::batch([select, load, top, self.load_pictures()])
+    }
+
+    /// Zeigt die Cookie-Abfrage der Seite in einem eigenen Fenster.
+    fn ask_consent(&mut self) -> Task<Message> {
+        let Some(story) = self.selected().cloned() else { return Task::none() };
+        let Some(preview) = self.preview.take_if(|p| p.story_id == story.id) else { return Task::none() };
+        let (preview, load) = preview.ask(self.cfg.clone(), &story);
+        self.preview = Some(preview);
+        load
+    }
+
+    /// Lädt neue Artikel der freigegebenen Seiten, wenn das eingeschaltet ist.
+    fn preload_browser(&mut self) -> Task<Message> {
+        let wanted = browser::SUPPORTED && self.is_on(Toggle::BrowserPreload) && !self.browser_hosts.is_empty();
+        if !wanted || self.preloading {
+            return Task::none();
+        }
+        self.preloading = true;
+        let cfg = self.cfg.clone();
+        in_background(move || browser::preload(&cfg), Message::BrowserPreloaded)
     }
 
     fn close_preview(&mut self) -> Task<Message> {
@@ -973,12 +1004,13 @@ impl App {
     }
 
     fn preview_loaded(&mut self, id: &str, result: Result<Loaded, String>) -> Task<Message> {
+        self.browser_hosts = browser::hosts(&self.db);
         // Nur Vollständiges speichern, alles andere beim nächsten Mal neu versuchen.
         if let Ok(Loaded { html, note: None }) = &result {
             let _ = self.db.set_full_text(id, html);
         }
         let Some(story) = self.selected().filter(|s| s.id == id).cloned() else { return Task::none() };
-        let Some(preview) = self.preview.as_mut().filter(|p| p.story_id == id && p.state == State::Loading) else {
+        let Some(preview) = self.preview.as_mut().filter(|p| p.story_id == id && matches!(p.state, State::Loading | State::Asking)) else {
             return Task::none();
         };
         preview.loaded(&story, result);
@@ -1132,6 +1164,7 @@ impl App {
                 self.reload_nav();
                 self.reload_keeping_open();
                 self.load_relations();
+                return self.preload_browser();
             }
             Message::SetToggle(t, on) => return self.set_toggle(t, on),
             Message::SetNumber(n, up) => {
@@ -1150,6 +1183,23 @@ impl App {
             Message::Rules(e) => return self.update_rules(e),
             Message::OpenPreview => return self.open_preview(),
             Message::ClosePreview => return self.close_preview(),
+            Message::AskConsent => return self.ask_consent(),
+            Message::BrowserPreloaded(result) => {
+                self.preloading = false;
+                match result {
+                    Ok(0) => {}
+                    Ok(n) => self.status = format!("{n} Artikel vorab geladen"),
+                    Err(e) => self.status = format!("Vorabladen fehlgeschlagen: {e}"),
+                }
+            }
+            Message::ClearBrowser => {
+                let cfg = self.cfg.clone();
+                return in_background(move || browser::clear(&cfg), Message::BrowserCleared);
+            }
+            Message::BrowserCleared(result) => {
+                self.browser_hosts = browser::hosts(&self.db);
+                self.status = result.map_or_else(|e| format!("Cookies nicht gelöscht: {e}"), |_| "Cookies gelöscht".into());
+            }
             Message::PreviewLoaded(id, result) => return self.preview_loaded(&id, result),
             Message::ToggleBundle(id) => self.toggle_bundle(&id),
             Message::ToggleSimilar => self.show_similar = !self.show_similar,
@@ -1780,14 +1830,15 @@ fn nav_key(n: &Nav) -> String {
 
 /// Führt eine blockierende Anmeldung im Hintergrund aus.
 fn login_task(f: impl FnOnce() -> anyhow::Result<String> + Send + 'static) -> Task<Message> {
-    Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || f().map_err(|e| format!("{e:#}")))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
-        },
-        Message::LoggedIn,
-    )
+    in_background(move || f().map_err(|e| format!("{e:#}")), Message::LoggedIn)
+}
+
+/// Führt Blockierendes in einem eigenen Thread aus.
+fn in_background<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    done: impl Fn(Result<T, String>) -> Message + Send + 'static,
+) -> Task<Message> {
+    Task::perform(async move { tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(e.to_string())) }, done)
 }
 
 /// Läuft im Hintergrund-Thread mit eigener DB-Verbindung.

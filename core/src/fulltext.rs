@@ -17,7 +17,9 @@ const CLUTTER: &str = "nav, aside, footer, form, dialog, [role=navigation], [rol
     [id^=cmp-], [id*=consent i], [class*=consent i], [class*=breadcrumb i], \
     [class^=aawp], [class*=author-box], [class*=authorbox], [class*=disclaimer], [id*=toc-container], \
     [class*=plus-teaser], [id*=plus-teaser], [class*=recommendation], [class*=newsletter i], \
-    [class*=social-share], [class*=sharing]";
+    [class*=social-share], [class*=sharing], \
+    [role=tooltip], .sr-only, .visually-hidden, \
+    .go-vh, [class*=go-button], [class*=go-bookmark], .go-alink, [class*=affiliate-disclosure], .go-article-end";
 
 /// Absätze, die so beginnen, sind Beiwerk.
 const CLUTTER_TEXT: &[&str] = &[
